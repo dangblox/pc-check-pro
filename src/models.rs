@@ -1,0 +1,481 @@
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum Severity {
+    Clean = 0,
+    Info = 1,
+    Medium = 2,
+    High = 3,
+    Critical = 4,
+}
+
+impl Severity {
+    pub fn label_vi(&self) -> &'static str {
+        match self {
+            Severity::Clean => "BÌNH THƯỜNG",
+            Severity::Info => "CHẠY NGẦM / ẨN",
+            Severity::Medium => "CẦN CHÚ Ý",
+            Severity::High => "NGHI VẤN CAO",
+            Severity::Critical => "NGUY HIỂM CAO",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SignatureStatus {
+    Pending,
+    SignedValid,
+    Unsigned,
+    InvalidSignature,
+    FileMissing,
+    AccessDenied,
+}
+
+impl SignatureStatus {
+    pub fn label_vi(&self) -> &'static str {
+        match self {
+            SignatureStatus::Pending => "Đang kiểm tra...",
+            SignatureStatus::SignedValid => "Đã ký số hợp lệ",
+            SignatureStatus::Unsigned => "Chưa ký số (Unsigned)",
+            SignatureStatus::InvalidSignature => "Chữ ký số LỖI / GIẢ MẠO!",
+            SignatureStatus::FileMissing => "File không tồn tại",
+            SignatureStatus::AccessDenied => "Không truy cập được",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RiskFlag {
+    pub label: String,
+    pub detail: String,
+    pub severity: Severity,
+    pub score: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum PeCapability {
+    MemoryWrite,
+    MemoryRead,
+    ProcessInjection,
+    ThreadHijack,
+    DirectSyscall,
+    InputHookMacro,
+    OverlayStreamProof,
+    DriverLoadByovd,
+    AntiDebugEvasion,
+    GameHackStrings,
+    PackedHighEntropy,
+    RwxSection,
+    SuspiciousExports,
+}
+
+impl PeCapability {
+    pub fn badge(&self) -> &'static str {
+        match self {
+            PeCapability::MemoryWrite => "WRITE-MEM",
+            PeCapability::MemoryRead => "READ-MEM",
+            PeCapability::ProcessInjection => "INJECTOR",
+            PeCapability::ThreadHijack => "THREAD-HIJACK",
+            PeCapability::DirectSyscall => "SYSCALL/NT",
+            PeCapability::InputHookMacro => "MACRO/AIM",
+            PeCapability::OverlayStreamProof => "OVERLAY/SP",
+            PeCapability::DriverLoadByovd => "KERNEL/BYOVD",
+            PeCapability::AntiDebugEvasion => "ANTI-DEBUG",
+            PeCapability::GameHackStrings => "CHEAT-STR",
+            PeCapability::PackedHighEntropy => "PACKED",
+            PeCapability::RwxSection => "PE-RWX",
+            PeCapability::SuspiciousExports => "HOOK-EXPORT",
+        }
+    }
+
+    pub fn label_vi(&self) -> &'static str {
+        match self {
+            PeCapability::MemoryWrite => "Ghi/Sửa bộ nhớ tiến trình khác",
+            PeCapability::MemoryRead => "Đọc bộ nhớ tiến trình khác",
+            PeCapability::ProcessInjection => "Tiêm DLL / mã từ xa vào tiến trình khác",
+            PeCapability::ThreadHijack => "Chiếm quyền luồng / APC Injection",
+            PeCapability::DirectSyscall => "Dùng hàm NT/Syscall cấp thấp (ẩn API)",
+            PeCapability::InputHookMacro => "Giả lập chuột/phím / Hook input (Macro/Aimbot)",
+            PeCapability::OverlayStreamProof => "Tạo Overlay / Chống quay màn hình",
+            PeCapability::DriverLoadByovd => "Nạp Kernel Driver / Giao tiếp BYOVD",
+            PeCapability::AntiDebugEvasion => "Kỹ thuật chống soi / Anti-Debug",
+            PeCapability::GameHackStrings => "Chứa định danh đặc trưng của phần mềm hack game",
+            PeCapability::PackedHighEntropy => "Bị mã hóa / nén Packer (Entropy cao)",
+            PeCapability::RwxSection => "Có section PE vừa Đọc-Ghi-Thực thi (RWX)",
+            PeCapability::SuspiciousExports => "Xuất hàm nghi vấn Hook / Inject",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PeIdentity {
+    pub original_filename: String,
+    pub internal_name: String,
+    pub product_name: String,
+    pub file_description: String,
+    pub company_name: String,
+    pub file_version: String,
+    pub pdb_path: String,
+    pub manifest_name: String,
+    pub manifest_description: String,
+    pub compile_time: String,
+    pub requests_admin_manifest: bool,
+    pub is_renamed: bool,
+    pub icon_count: usize,
+    pub embedded_logo_count: usize,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PeAnalysis {
+    pub analyzed: bool,
+    pub is_pe: bool,
+    pub is_64bit: bool,
+    pub is_dll: bool,
+    pub file_size: u64,
+    pub max_entropy: f64,
+    pub packed_sections: Vec<String>,
+    pub rwx_sections: Vec<String>,
+    pub capabilities: Vec<PeCapability>,
+    pub matched_apis: Vec<String>,
+    pub matched_strings: Vec<String>,
+    pub suspicious_exports: Vec<String>,
+    pub risk_score: u32,
+    pub summary: String,
+}
+
+impl PeAnalysis {
+    pub fn has_memory_rewrite(&self) -> bool {
+        self.capabilities.contains(&PeCapability::MemoryWrite)
+            || self.capabilities.contains(&PeCapability::ProcessInjection)
+            || self.capabilities.contains(&PeCapability::ThreadHijack)
+    }
+
+    pub fn is_suspicious(&self) -> bool {
+        self.risk_score >= 25
+            || self.has_memory_rewrite()
+            || self.capabilities.contains(&PeCapability::DriverLoadByovd)
+            || self.capabilities.contains(&PeCapability::GameHackStrings)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WindowInfo {
+    pub hwnd: usize,
+    pub pid: u32,
+    pub process_name: String,
+    pub process_path: String,
+    pub title: String,
+    pub class_name: String,
+    pub is_visible: bool,
+    pub is_minimized: bool,
+    pub is_cloaked: bool,
+    pub cloaked_reason: u32,
+    pub is_topmost: bool,
+    pub is_layered: bool,
+    pub is_transparent_clickthrough: bool,
+    pub is_tool_window: bool,
+    pub alpha: u8,
+    pub display_affinity: u32,
+    pub rect: [i32; 4],
+    pub width: i32,
+    pub height: i32,
+    pub is_offscreen: bool,
+    pub is_zero_alpha: bool,
+    pub is_stream_proof: bool,
+    pub is_suspicious_overlay: bool,
+    pub is_system_helper: bool,
+    pub is_system_process: bool,
+    pub flags: Vec<RiskFlag>,
+    pub risk_score: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProcessInfo {
+    pub pid: u32,
+    pub ppid: u32,
+    pub name: String,
+    pub path: String,
+    pub path_accessible: bool,
+    pub file_exists: bool,
+    pub file_is_hidden_attr: bool,
+    pub memory_mb: f64,
+    pub start_time: String,
+    pub start_timestamp: u64,
+    pub visible_window_count: usize,
+    pub hidden_window_count: usize,
+    pub overlay_window_count: usize,
+    pub stream_proof_count: usize,
+    pub window_titles: Vec<String>,
+    pub signature: SignatureStatus,
+    pub signer_name: String,
+    pub is_system_process: bool,
+    pub is_game_process: bool,
+    pub is_background_hidden_app: bool,
+    pub pe_analysis: Option<PeAnalysis>,
+    pub pe_identity: Option<PeIdentity>,
+    pub flags: Vec<RiskFlag>,
+    pub risk_score: u32,
+    pub max_severity: Severity,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModuleInfo {
+    pub name: String,
+    pub path: String,
+    pub base_addr: usize,
+    pub size_kb: u64,
+    pub exists_on_disk: bool,
+    pub is_system: bool,
+    pub signature: SignatureStatus,
+    pub pe_analysis: Option<PeAnalysis>,
+    pub suspicious_reasons: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemoryRegionInfo {
+    pub base_addr: usize,
+    pub size_kb: u64,
+    pub protect: u32,
+    pub mem_type: u32,
+    pub is_rwx: bool,
+    pub is_private_exec: bool,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemoryScanResult {
+    pub pid: u32,
+    pub accessible: bool,
+    pub error: Option<String>,
+    pub rwx_count: usize,
+    pub rwx_total_kb: u64,
+    pub private_exec_count: usize,
+    pub private_exec_total_kb: u64,
+    pub max_private_exec_kb: u64,
+    pub regions: Vec<MemoryRegionInfo>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HandleThreat {
+    pub source_pid: u32,
+    pub source_name: String,
+    pub source_path: String,
+    pub source_signed: SignatureStatus,
+    pub target_pid: u32,
+    pub target_name: String,
+    pub target_is_game: bool,
+    pub granted_access: u32,
+    pub access_labels: Vec<String>,
+    pub severity: Severity,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DriverInfo {
+    pub name: String,
+    pub path: String,
+    pub base_addr: usize,
+    pub signature: SignatureStatus,
+    pub is_byovd_vulnerable: bool,
+    pub is_suspicious_path: bool,
+    pub suspicious_reasons: Vec<String>,
+    pub severity: Severity,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SystemIntegrityInfo {
+    pub test_signing_enabled: bool,
+    pub debug_mode_enabled: bool,
+    pub code_integrity_options: u32,
+    pub notes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeepProcessFinding {
+    pub pid: u32,
+    pub name: String,
+    pub path: String,
+    pub category: String,
+    pub detail: String,
+    pub severity: Severity,
+    pub score: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MouseAppFinding {
+    pub pid: u32,
+    pub process_name: String,
+    pub path: String,
+    pub brand_or_tool: String,
+    pub category: String, // "Tool Macro / AutoClick", "Phần mềm Chuột Hãng", "App Giả Lập Input"
+    pub risk_note: String,
+    pub severity: Severity,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MouseDriverFinding {
+    pub name: String,
+    pub path: String,
+    pub label: String,
+    pub detail: String,
+    pub severity: Severity,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConnectedMouseDevice {
+    pub device_path: String,
+    pub vid: String,
+    pub pid_hex: String,
+    pub vendor_name: String,
+    pub button_count: u32,
+    pub sample_rate: u32,
+    pub is_virtual: bool,
+    pub is_hardware_spoof_risk: bool,
+    pub is_onboard_macro_brand: bool,
+    pub note: String,
+    pub severity: Severity,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct MouseAuditReport {
+    pub scanned_at: String,
+    pub duration_ms: u64,
+    pub running_mouse_apps: Vec<MouseAppFinding>,
+    pub virtual_input_drivers: Vec<MouseDriverFinding>,
+    pub connected_mice: Vec<ConnectedMouseDevice>,
+    pub total_physical_mice: usize,
+    pub total_virtual_or_spoof_mice: usize,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DeepScanResult {
+    pub scanned_at: String,
+    pub duration_ms: u64,
+    pub handle_threats: Vec<HandleThreat>,
+    pub suspicious_drivers: Vec<DriverInfo>,
+    pub total_drivers_checked: usize,
+    pub system_integrity: SystemIntegrityInfo,
+    pub process_findings: Vec<DeepProcessFinding>,
+    pub memory_rewrite_binaries_count: usize,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ScanSnapshot {
+    pub scanned_at: String,
+    pub scan_duration_ms: u64,
+    pub is_admin: bool,
+    pub virtual_screen: [i32; 4],
+    pub processes: Vec<ProcessInfo>,
+    pub windows: Vec<WindowInfo>,
+    pub total_processes: usize,
+    pub hidden_background_apps: usize,
+    pub hidden_user_windows: usize,
+    pub high_risk_count: usize,
+    pub overlay_count: usize,
+    pub stream_proof_count: usize,
+    pub deleted_exe_count: usize,
+    pub memory_rewrite_count: usize,
+    pub renamed_app_count: usize,
+    pub game_detected: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ProcessDiff {
+    pub opened: Vec<ProcessInfo>,
+    pub closed: Vec<ProcessInfo>,
+    pub newly_flagged_threats: Vec<ProcessInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WebhookHealthState {
+    Unconfigured,
+    Checking,
+    Online,
+    InvalidUrl,
+    Error,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WebhookStatus {
+    pub state: WebhookHealthState,
+    pub webhook_name: String,
+    pub channel_id: String,
+    pub latency_ms: u64,
+    pub last_checked: String,
+    pub last_http_code: u16,
+    pub message: String,
+    pub consecutive_failures: u32,
+    pub total_sent: u64,
+    pub total_failed: u64,
+}
+
+impl Default for WebhookStatus {
+    fn default() -> Self {
+        Self {
+            state: WebhookHealthState::Unconfigured,
+            webhook_name: String::new(),
+            channel_id: String::new(),
+            latency_ms: 0,
+            last_checked: String::from("Chưa kiểm tra"),
+            last_http_code: 0,
+            message: String::from("Chưa dán link Discord Webhook."),
+            consecutive_failures: 0,
+            total_sent: 0,
+            total_failed: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WebhookLogEntry {
+    pub timestamp: String,
+    pub event_type: String,
+    pub summary: String,
+    pub success: bool,
+    pub http_code: u16,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppConfig {
+    pub webhook_url: String,
+    pub webhook_enabled: bool,
+    pub webhook_check_interval_secs: u64,
+    pub player_tag: String,
+    pub notify_all_new_apps: bool,
+    pub notify_suspicious_new_apps_only: bool,
+    pub notify_app_closed: bool,
+    pub notify_high_risk_threats: bool,
+    pub notify_deep_scan_findings: bool,
+    pub notify_session_events: bool,
+    pub auto_unhide: bool,
+    pub game_mode: bool,
+    pub auto_scan: bool,
+    pub scan_interval_secs: u64,
+    pub discord_invite_url: String,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            webhook_url: String::new(),
+            webhook_enabled: true,
+            webhook_check_interval_secs: 20,
+            player_tag: String::new(),
+            notify_all_new_apps: true,
+            notify_suspicious_new_apps_only: false,
+            notify_app_closed: true,
+            notify_high_risk_threats: true,
+            notify_deep_scan_findings: true,
+            notify_session_events: true,
+            auto_unhide: false,
+            game_mode: true,
+            auto_scan: true,
+            scan_interval_secs: 3,
+            discord_invite_url: String::from("https://discord.com/invite/TvGdRvbGvY"),
+        }
+    }
+}

@@ -1,0 +1,9 @@
+/target
+**/*.rs.bk
+*.exe
+*.pdb
+*.o
+pc_check_*.json
+PC_Check_Report_*
+.DS_Store
+Thumbs.db
