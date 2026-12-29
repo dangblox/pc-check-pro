@@ -1,46 +1,51 @@
-# 🛡️ PC Check Pro (Open Source)
+# 🛡️ PC Check Pro v2.4.0 (Open Source)
 
-**PC Check Pro** là phần mềm mã nguồn mở viết bằng **Rust (`eframe`/`egui` + Win32/NT API)** dành cho cộng đồng game thủ và trọng tài giải đấu để kiểm tra minh bạch các ứng dụng đang chạy trên Windows — **siêu nhẹ (~2.15 MB), không quét ổ cứng gây lag game, giám sát trực tiếp theo thời gian thực và gửi cảnh báo tự động về Discord Webhook.**
+**PC Check Pro** là phần mềm mã nguồn mở viết bằng **Rust (`eframe`/`egui` + Win32/NT API)** dành cho cộng đồng game thủ và trọng tài giải đấu để kiểm tra minh bạch các ứng dụng đang chạy trên Windows — **siêu nhẹ (~2.26 MB), không quét ổ cứng gây lag game, tích hợp lõi Anti-Cheat / Risk Score (0–100) / HWID, bắt Macro spam phím & chuột thời gian thực và gửi cảnh báo tự động về Discord Webhook.**
 
 ---
 
 ## ✨ Tính năng nổi bật
 
-### 1. Soi sâu ứng dụng đang chạy & Chống đổi tên giả dạng
-- **Phân tích PE tĩnh (không chạy mã đích)**: đọc bảng Import (IAT + Delay-Import), Export, Entropy section, Packer (`.vmp`, `.themida`, `UPX`...) và phát hiện ứng dụng chưa ký số có khả năng **ghi/sửa bộ nhớ tiến trình khác (Memory Rewrite)** hoặc **tiêm DLL / Shellcode**.
-- **Chống đổi tên file giả dạng**: đối chiếu trực tiếp tên đang chạy với `OriginalFilename`, `InternalName`, `ProductName`, `FileDescription`, `CompanyName`, **Debug PDB Path (CodeView `RSDS`)**, Manifest và **Nhà phát hành chữ ký số Authenticode (`Signer`)**.
-- **Bắt giả mạo tiến trình**: phát hiện file giả danh tiến trình Windows (`svchost.exe`, `dwm.exe`...) hoặc ứng dụng phổ biến (`chrome.exe`, `discord.exe`, `notepad.exe`...) nhưng không có chữ ký số hợp lệ.
-- **Phát hiện Self-Destruct**: cảnh báo ngay nếu file `.exe` đã bị xóa khỏi ổ đĩa trong khi vẫn đang chạy trong RAM.
+### 1. Phát hiện Macro Spam Phím & Chuột Thời Gian Thực (Raw Input • 0% lag)
+- **Bắt spam phím (`R`, `Space`, `E`, `Q`, `F`, click chuột, combo đa phím...)** chạy nền ngay cả khi đang ở trong game toàn màn hình, dùng **Windows Raw Input (`RIDEV_INPUTSINK`)** — **không dùng `SetWindowsHookEx` tránh báo nhầm Keylogger** và không lưu văn bản/mật khẩu.
+- **5 lớp phát hiện chuyên sâu:**
+  - **Quá giới hạn con người (`SuperhumanSpeed`):** Spam phím đơn **≥ 16–20 lần/giây** hoặc click chuột **≥ 18–22 CPS** liên tục.
+  - **Nhịp đều bất thường kiểu máy (`RoboticRegularity`):** Đo **StdDev**, **MAD (chống nhiễu lag)** và **Shannon Timing Entropy (bit)** — bắt cả macro chỉnh tốc độ chậm kiểu người (`8–15 phím/s`).
+  - **Xung nhấn-thả siêu ngắn (`UltraShortMacroPulse`):** Phát hiện thời gian giữ phím `≤ 14 ms` đều tăm tắp.
+  - **Phím giả lập phần mềm (`SoftwareInjected`):** Kiểm tra `RAWINPUTHEADER.hDevice == NULL` — bắt tức thì **AutoHotkey / Python / `SendInput` / TinyTask** kể cả khi có randomizer.
+  - **Click lặp tọa độ điểm ảnh cố định `(x, y)` (`FixedCoordinateClick`)** và **Combo đa phím lặp đều (`MultiKeyComboMacro`)**.
+- **Biểu đồ cột nhịp bấm trực tiếp (ms)** kèm vạch tham chiếu `50ms (20/s)` và tự động lọc bỏ việc giữ lì phím (Windows auto-repeat).
 
-### 2. Soi toàn bộ Icon (`.ico`) & Logo (`.png` / `.bmp`) bên trong app
-- Hiển thị trực tiếp icon `.ico` ngay trên từng dòng tiến trình.
-- Mục **Soi Icon & Logo** bóc tách toàn bộ tài nguyên ảnh bên trong tệp thực thi (`RT_ICON`, `RT_BITMAP`, `RT_RCDATA`, PNG nhúng trong mã) ở chế độ chỉ đọc an toàn, có hộp thoại **phóng to kèm chuyển nền tối/sáng** để kiểm tra logo ẩn.
+### 2. Lõi Anti-Cheat, Risk Score (0–100), HWID & Tự Bảo Vệ Chống Vượt Mặt
+- **Thang Điểm Rủi Ro Tổng Hợp (`0–100`) chuẩn 4 ngưỡng:** `0–29` An toàn • `30–60` Cảnh báo ngầm (tránh báo nhầm) • `61–89` Nghi vấn cao • `≥ 90` Nguy hiểm nghiêm trọng.
+- **Định danh phần cứng (`HWID SHA-256`):** Băm từ SMBIOS Mainboard UUID + Disk Serial + thông số máy, tự động đính kèm trong báo cáo Desktop và mọi cảnh báo Discord.
+- **Tự bảo vệ Anti-Bypass:**
+  - Khóa chuẩn toàn vẹn vùng mã **`.text` (CRC32 + SHA-256)** chống Byte Patching / NOPing.
+  - Quét Inline Hook prologue trên `LoadLibraryA`, `LoadLibraryW`, `LdrLoadDll` + `LdrRegisterDllNotification` (ngoài Loader Lock).
+  - **Anti-Debugging:** Kiểm tra `IsDebuggerPresent`, `CheckRemoteDebuggerPresent` và thanh ghi **Hardware Breakpoints `Dr0–Dr3`**.
+  - **Dual Watchdog Thread (`A ↔ B`):** Giám sát chéo chống đóng băng (Suspend) luồng quét bằng tool ngoài.
 
-### 3. Soi chuyên sâu Phần mềm Chuột, Macro & Input Ảo (0% quét file ổ cứng)
-- **Nhận diện 45+ phần mềm chuột & công cụ Macro** đang chạy (kể cả khi đổi tên): `AutoHotkey`, `reWASD`, `X-Mouse Button Control`, `TinyTask`, `AutoClicker`, `Keyran`, `BotMek`, `Bloody 7/6/Oscar`, `Logitech G HUB / LGS`, `Razer Synapse`, `SteelSeries GG`, `Corsair iCUE`, `Glorious`, `VXE / VGN / ATK`, `Attack Shark`, `Darmoshark`, `Ajazz`, `MCHOSE`, `DareU`, `Fantech`, `Redragon`, `Pulsar`, `RawAccel`...
-- **Driver chuột ảo & Kernel Input**: phát hiện `Interception` (`mouse.sys` / `keyboard.sys`), `DD Virtual Driver`, `reWASD`, `ViGEmBus`, `HidHide`, `vJoy`, `RawAccel`, driver ảo của Logitech/Razer.
-- **Thiết bị Chuột USB / HID (`Windows Raw Input`)**: hiển thị hãng chuột (`VID:PID`), phát hiện chuột ảo, chuột Bloody (có chip nhớ Core 3/4) và cảnh báo thiết bị HID giả lập phần cứng (`Arduino`, `Teensy`, `Raspberry Pi Pico`, `ESP32`).
-- **Ô Test trực tiếp Macro lưu trong chip nhớ chuột**: đo CPS, độ lệch chuẩn nhịp click (`StdDev ms`) và phát hiện chuột tự kéo thẳng xuống khi bấm giữ (No-Recoil).
+### 3. Soi sâu ứng dụng đang chạy, Chống đổi tên & Soi Icon/Logo
+- **Phân tích PE tĩnh (không chạy mã đích):** đọc bảng Import (IAT + Delay-Import), Export, Entropy section, Packer (`.vmp`, `.themida`, `UPX`...) và phát hiện ứng dụng chưa ký số có khả năng **ghi/sửa bộ nhớ (Memory Rewrite)** hoặc **tiêm DLL / Shellcode**.
+- **Chống đổi tên file giả dạng:** đối chiếu tên đang chạy với `OriginalFilename`, `InternalName`, `ProductName`, `CompanyName`, **Debug PDB Path (`RSDS`)**, Manifest và **Nhà phát hành chữ ký số Authenticode (`Signer`)**.
+- **Soi toàn bộ Icon (`.ico`) & Logo (`.png` / `.bmp`)** bên trong tệp thực thi với chế độ phóng to đổi nền tối/sáng.
+- **Phát hiện Self-Destruct:** cảnh báo ngay nếu file `.exe` bị xóa khỏi ổ đĩa trong khi vẫn chạy trong RAM.
 
-### 4. Soi Sâu Hệ Thống Trực Tiếp & Cửa Sổ Ẩn
-- **Bảng Handle Kernel (`NtQuerySystemInformation`)**: bắt sống tiến trình lạ đang mở Handle đọc/ghi RAM (`VM_WRITE` / `VM_READ` / `CREATE_THREAD`) trực tiếp vào Game.
-- **Kernel Driver & Toàn vẹn Windows**: kiểm tra driver chưa ký số, driver BYOVD dễ bị lợi dụng, kiểm tra trạng thái **Test-Signing Mode** và **Kernel Debug Mode**.
-- **Cửa sổ ẩn, Overlay ESP & Chống quay màn hình (`Stream-Proof`)**: phát hiện `WDA_EXCLUDEFROMCAPTURE`, cửa sổ trong suốt click-through topmost, cửa sổ đẩy ra ngoài màn hình hoặc `Alpha = 0`, kèm nút **Kéo tất cả cửa sổ ẩn ra màn hình / Thu gọn lại**.
+### 4. Phần mềm Chuột Hãng, Driver Ảo & USB/HID (0% quét ổ cứng)
+- **Nhận diện 45+ phần mềm chuột & Macro** đang chạy (kể cả khi đổi tên): `AutoHotkey`, `reWASD`, `X-Mouse`, `TinyTask`, `AutoClicker`, `Bloody 7/Oscar`, `Logitech G HUB / LGS`, `Razer Synapse`, `SteelSeries GG`, `Corsair iCUE`, `Glorious`, `VXE / VGN / ATK`, `Attack Shark`, `Darmoshark`, `Ajazz`, `MCHOSE`, `RawAccel`...
+- **Driver chuột ảo & USB/HID Spoof:** phát hiện `Interception`, `DD Virtual`, `reWASD`, `ViGEmBus`, `HidHide`, `vJoy`, chuột Bloody (chip nhớ Core 3/4) và phần cứng giả lập (`Arduino`, `Teensy`, `Pico`, `ESP32`), kèm ô test CPS & No-Recoil.
 
-### 5. Discord Webhook chỉnh trực tiếp & Kiểm tra sống/chết liên tục
-- Dán/chỉnh link Webhook ngay trong ứng dụng (tự lưu vào `%APPDATA%\pc-check-rust\config.json`, có nút Ẩn/Hiện link tránh lộ token khi screenshare).
-- Tự động ping kiểm tra trạng thái Webhook liên tục (`HTTP GET`, không spam kênh) kèm tên Bot, ping ms và nhật ký gửi.
-- Gửi thông báo tự động khi **mở thêm app mới**, **đóng app**, **phát hiện app đổi tên / sửa RAM / Macro**, hoặc khi người dùng **mở/tắt PC Check Pro**.
-
-### 6. Ưu tiên độ mượt tối đa khi chơi game
-- **Chế độ Chơi Game (mặc định BẬT)**: mọi luồng quét chạy ở mức ưu tiên thấp (`THREAD_PRIORITY_BELOW_NORMAL` / `IDLE`), không quét ổ đĩa, cache O(1) giúp vòng quét chỉ mất **~15 ms** và giảm tải GPU về **0% khi thu nhỏ cửa sổ**.
-- Tự động yêu cầu quyền **Administrator** qua UAC khi mở để đọc đủ tiến trình, DLL, RAM và Handle hệ thống.
+### 5. Soi Sâu Hệ Thống Trực Tiếp, Cửa Sổ Ẩn & Discord Webhook
+- **Bảng Handle Kernel (`NtQuerySystemInformation`), Kernel Driver BYOVD, Test-Signing / Debug Mode, Overlay ESP & Stream-Proof (`WDA_EXCLUDEFROMCAPTURE`)**, kèm nút kéo tất cả cửa sổ ẩn ra màn hình.
+- **Discord Webhook chỉnh trực tiếp:** kiểm tra sống/chết liên tục (`HTTP GET`, không spam), tự gửi cảnh báo kèm HWID khi mở/đóng app, phát hiện sửa RAM, đổi tên hay **Macro spam ngay cả khi thu nhỏ app lúc chơi game**.
+- **Chế độ Chơi Game (mặc định BẬT):** không quét ổ đĩa, 0% GPU khi thu nhỏ cửa sổ, tự động yêu cầu quyền **Administrator (UAC)** khi mở.
 
 ---
 
 ## 📦 Tải về & Sử dụng
 
-1. Tải file `PC-Check-Pro.exe` mới nhất tại mục **[Releases](../../releases)**.
+1. Tải file `PC-Check-Pro.exe` mới nhất tại: **[Releases v2.4.0](https://github.com/dangblox/pc-check-pro/releases/latest)**  
+   Hoặc tải trực tiếp: https://github.com/dangblox/pc-check-pro/releases/download/v2.4.0/PC-Check-Pro.exe
 2. Nhấp đúp `PC-Check-Pro.exe` và chọn **Yes** ở hộp thoại cấp quyền Administrator (UAC).
 3. *(Tùy chọn)* Vào mục **Discord Webhook** → dán link Webhook kênh Discord của bạn để bật giám sát trực tiếp.
 
@@ -52,7 +57,7 @@ Yêu cầu: **Rust toolchain** (`x86_64-pc-windows-gnu` kèm MinGW-w64 `gcc`/`wi
 
 ```powershell
 # Clone repository
-git clone https://github.com/huynhhaidang2407-spec/pc-check-pro.git
+git clone https://github.com/dangblox/pc-check-pro.git
 cd pc-check-pro
 
 # Biên dịch bản release tối ưu kích thước
@@ -67,14 +72,16 @@ File đầu ra nằm tại `target/release/pc-check-pro.exe`.
 
 | File | Vai trò |
 |---|---|
-| `src/main.rs` | Điểm khởi chạy, tự nâng quyền Admin & hỗ trợ CLI kiểm thử (`--dump-json`, `--check-pe`, `--check-assets`, `--check-mouse`, `--check-webhook`) |
-| `src/ui.rs` & `src/ui_widgets.rs` | Giao diện Dark Mode tiếng Việt (`eframe`/`egui`), Chế độ Chơi Game 0% GPU nền |
+| `src/main.rs` | Điểm khởi chạy, tự nâng quyền Admin & CLI kiểm thử (`--dump-json`, `--check-pe`, `--check-assets`, `--check-mouse`, `--test-macro-algo`, `--test-anticheat`, `--check-webhook`) |
+| `src/ui.rs` & `src/ui_widgets.rs` | Giao diện Dark Mode tiếng Việt (`eframe`/`egui`), thanh Risk Score, biểu đồ nhịp bấm & Chế độ Chơi Game 0% GPU nền |
+| `src/macro_detector.rs` | Bộ bắt Macro spam phím/chuột/combo thời gian thực qua Windows Raw Input (StdDev, MAD, Shannon Entropy, Fixed-XY, `hDevice == NULL`) |
+| `src/anticheat_guard.rs` | Lõi Anti-Cheat cục bộ: Risk Score `0–100`, HWID SHA-256, toàn vẹn `.text` (CRC32/SHA-256), Inline Hook, `LdrRegisterDllNotification`, Anti-Debug (`Dr0–Dr3`) & Dual Watchdog |
 | `src/scanner.rs` | Quét tiến trình, cửa sổ ẩn/Overlay/Stream-Proof, chống đổi tên & phát hiện mở/đóng app |
 | `src/pe_analyzer.rs` | Phân tích PE32/PE32+ tĩnh (IAT, Export, Entropy, Packer, khả năng sửa RAM) dùng mã băm FNV-1a |
 | `src/pe_assets.rs` | Bóc tách toàn bộ Icon `.ico`, Bitmap, Logo `.png`, `VS_VERSION_INFO`, Manifest & Debug PDB Path |
 | `src/deep_scanner.rs` | Quét Handle Kernel, Kernel Driver BYOVD, Test-Signing, DLL Inject & RAM `VirtualQueryEx` |
 | `src/mouse_monitor.rs` | Soi phần mềm chuột hãng, tool Macro, Driver chuột ảo & thiết bị USB/HID Raw Input |
-| `src/webhook.rs` | Client Discord Webhook bằng Windows WinHTTP native, kiểm tra sống/chết liên tục & hàng đợi chống spam |
+| `src/webhook.rs` | Client Discord Webhook bằng Windows WinHTTP native, kiểm tra sống/chết liên tục & đính kèm HWID |
 | `src/win_api.rs` | Wrapper Win32/NT API, xác thực chữ ký số (`WinVerifyTrust`), lấy tên nhà phát hành (`CryptQueryObject`) |
 | `src/config.rs` & `src/models.rs` | Lưu cấu hình JSON và định nghĩa mô hình dữ liệu |
 

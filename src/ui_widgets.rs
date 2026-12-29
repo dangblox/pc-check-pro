@@ -274,7 +274,7 @@ pub fn sidebar_nav_item(
     badge_count: Option<(usize, bool)>,
 ) -> bool {
     let width = ui.available_width();
-    let height = 38.0;
+    let height = 29.0;
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
 
     if ui.is_rect_visible(rect) {

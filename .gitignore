@@ -1,4 +1,5 @@
 /target
+/anticheat-suite
 **/*.rs.bk
 *.exe
 *.pdb

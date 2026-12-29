@@ -349,6 +349,80 @@ pub struct MouseAuditReport {
     pub warnings: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MacroTriggerKind {
+    SuperhumanSpeed,
+    RoboticRegularity,
+    UltraShortMacroPulse,
+    SoftwareInjected,
+    MultiKeyComboMacro,
+    FixedCoordinateClick,
+}
+
+impl MacroTriggerKind {
+    pub fn label_vi(&self) -> &'static str {
+        match self {
+            MacroTriggerKind::SuperhumanSpeed => "QUÁ GIỚI HẠN CON NGƯỜI",
+            MacroTriggerKind::RoboticRegularity => "NHỊP ĐỀU BẤT THƯỜNG (MACRO)",
+            MacroTriggerKind::UltraShortMacroPulse => "XUNG NHẤN SIÊU NGẮN (MACRO)",
+            MacroTriggerKind::SoftwareInjected => "GIẢ LẬP PHẦN MỀM (SendInput)",
+            MacroTriggerKind::MultiKeyComboMacro => "COMBO MACRO LẶP ĐỀU",
+            MacroTriggerKind::FixedCoordinateClick => "CLICK TỌA ĐỘ CỐ ĐỊNH (AUTO-CLICK)",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MacroSpamAlert {
+    pub id: u64,
+    pub detected_at: String,
+    pub key_name: String,
+    pub trigger_kind: MacroTriggerKind,
+    pub severity: Severity,
+    pub peak_rate_per_sec: f64,
+    pub avg_interval_ms: f64,
+    pub stddev_ms: f64,
+    pub mad_ms: f64,
+    pub entropy_bits: f64,
+    pub avg_hold_ms: Option<f64>,
+    pub hold_stddev_ms: Option<f64>,
+    pub sample_count: usize,
+    pub is_software_injected: bool,
+    pub repeat_hits: u32,
+    pub detail: String,
+    pub recent_intervals_ms: Vec<f32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LiveKeyTelemetry {
+    pub key_name: String,
+    pub current_rate_per_sec: f64,
+    pub peak_rate_per_sec: f64,
+    pub avg_interval_ms: f64,
+    pub stddev_ms: Option<f64>,
+    pub mad_ms: Option<f64>,
+    pub entropy_bits: Option<f64>,
+    pub avg_hold_ms: Option<f64>,
+    pub hold_stddev_ms: Option<f64>,
+    pub burst_taps: usize,
+    pub is_software_injected: bool,
+    pub severity: Severity,
+    pub status_text: String,
+    pub recent_intervals_ms: Vec<f32>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct MacroMonitorSnapshot {
+    pub active: bool,
+    pub hook_ready: bool,
+    pub status_note: String,
+    pub live_key: Option<LiveKeyTelemetry>,
+    pub alerts: Vec<MacroSpamAlert>,
+    pub total_alerts_count: usize,
+    pub critical_alerts_count: usize,
+    pub total_injected_events: u64,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DeepScanResult {
     pub scanned_at: String,
@@ -436,6 +510,99 @@ pub struct WebhookLogEntry {
     pub success: bool,
     pub http_code: u16,
     pub detail: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RiskTier {
+    Clean,      // 0 - 29
+    SilentLog,  // 30 - 60
+    Challenge,  // 61 - 89
+    Disconnect, // >= 90
+}
+
+impl RiskTier {
+    pub fn from_score(score: u32) -> Self {
+        if score >= 90 {
+            RiskTier::Disconnect
+        } else if score >= 61 {
+            RiskTier::Challenge
+        } else if score >= 30 {
+            RiskTier::SilentLog
+        } else {
+            RiskTier::Clean
+        }
+    }
+
+    pub fn label_vi(&self) -> &'static str {
+        match self {
+            RiskTier::Clean => "AN TOÀN (0-29)",
+            RiskTier::SilentLog => "CẢNH BÁO NGẦM (30-60)",
+            RiskTier::Challenge => "YÊU CẦU XÁC THỰC (61-89)",
+            RiskTier::Disconnect => "NGẮT KẾT NỐI / BẰNG CHỨNG (≥90)",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct HwidInfo {
+    pub composite_hwid: String,
+    pub mainboard_hash: String,
+    pub disk_hash: String,
+    pub machine_hash: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AntiCheatViolation {
+    pub timestamp: String,
+    pub category: String,
+    pub score_delta: u32,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SelfIntegrityStatus {
+    pub text_size: usize,
+    pub text_crc32: u32,
+    pub text_sha256_short: String,
+    pub text_intact: bool,
+    pub loader_apis_clean: bool,
+    pub debugger_detected: bool,
+    pub hw_breakpoint_detected: bool,
+    pub watchdog_healthy: bool,
+    pub unsigned_injected_dlls: Vec<String>,
+    pub last_checked_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AntiCheatSnapshot {
+    pub hwid: HwidInfo,
+    pub integrity: SelfIntegrityStatus,
+    pub risk_score: u32,
+    pub risk_tier: RiskTier,
+    pub risk_breakdown: Vec<(String, u32)>,
+    pub cpu_percent: f64,
+    pub ram_mb: f64,
+    pub recent_violations: Vec<AntiCheatViolation>,
+}
+
+impl Default for AntiCheatSnapshot {
+    fn default() -> Self {
+        Self {
+            hwid: HwidInfo::default(),
+            integrity: SelfIntegrityStatus {
+                text_intact: true,
+                loader_apis_clean: true,
+                watchdog_healthy: true,
+                ..Default::default()
+            },
+            risk_score: 0,
+            risk_tier: RiskTier::Clean,
+            risk_breakdown: Vec::new(),
+            cpu_percent: 0.0,
+            ram_mb: 0.0,
+            recent_violations: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

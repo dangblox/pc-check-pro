@@ -1,6 +1,6 @@
 [package]
 name = "pc-check-pro"
-version = "2.3.0"
+version = "2.4.0"
 edition = "2021"
 description = "PC Check Pro - Live Running App Inspector & Discord Monitor"
 
@@ -29,7 +29,9 @@ features = [
     "Win32_Security_WinTrust",
     "Win32_Storage_FileSystem",
     "Win32_System_DataExchange",
+    "Win32_System_Diagnostics_Debug",
     "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Kernel",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
     "Win32_System_ProcessStatus",

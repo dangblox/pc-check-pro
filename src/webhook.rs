@@ -1,6 +1,6 @@
 use crate::models::{
-    AppConfig, DeepScanResult, MouseAuditReport, ProcessInfo, ScanSnapshot, Severity,
-    WebhookHealthState, WebhookLogEntry, WebhookStatus,
+    AppConfig, DeepScanResult, MacroSpamAlert, MouseAuditReport, ProcessInfo, ScanSnapshot,
+    Severity, WebhookHealthState, WebhookLogEntry, WebhookStatus,
 };
 use crate::win_api::{get_computer_and_user, set_thread_low_priority, to_wide_null};
 use chrono::Local;
@@ -30,6 +30,7 @@ pub enum WebhookCommand {
     NotifyThreat(ProcessInfo),
     NotifyDeepScan(DeepScanResult),
     NotifyMouseAlert(MouseAuditReport),
+    NotifyMacroSpam(MacroSpamAlert),
     NotifySession {
         started: bool,
         is_admin: bool,
@@ -74,6 +75,10 @@ impl WebhookController {
 
     pub fn send(&self, cmd: WebhookCommand) {
         let _ = self.tx.try_send(cmd);
+    }
+
+    pub fn sender(&self) -> Sender<WebhookCommand> {
+        self.tx.clone()
     }
 
     pub fn get_status(&self) -> WebhookStatus {
@@ -215,6 +220,19 @@ fn worker_loop(
                             mouse.total_virtual_or_spoof_mice
                         );
                         send_discord_payload(&cfg, "Cảnh Báo Chuột/Macro", &summary, &payload, &status, &logs);
+                    }
+                }
+                WebhookCommand::NotifyMacroSpam(alert) => {
+                    if cfg.webhook_enabled && cfg.notify_high_risk_threats && !cfg.webhook_url.is_empty() {
+                        let payload = build_macro_spam_embed(&cfg, &alert);
+                        let summary = format!(
+                            "Macro Spam {}: {:.1}/s (±{:.1}ms) — {}",
+                            alert.key_name,
+                            alert.peak_rate_per_sec,
+                            alert.stddev_ms,
+                            alert.trigger_kind.label_vi()
+                        );
+                        send_discord_payload(&cfg, "Phát Hiện Macro Spam", &summary, &payload, &status, &logs);
                     }
                 }
                 WebhookCommand::NotifySession {
@@ -552,10 +570,18 @@ fn push_log(logs: &Arc<Mutex<Vec<WebhookLogEntry>>>, entry: WebhookLogEntry) {
 
 fn player_header(cfg: &AppConfig) -> String {
     let (pc, user) = get_computer_and_user();
+    let hwid = crate::anticheat_guard::collect_hwid();
+    let hwid_short = &hwid.composite_hwid[..hwid.composite_hwid.len().min(16)];
     if cfg.player_tag.trim().is_empty() {
-        format!("🖥️ `{}` | 👤 `{}`", pc, user)
+        format!("🖥️ `{}` | 👤 `{}` | 🔑 HWID `{}`", pc, user, hwid_short)
     } else {
-        format!("🎮 **{}** | 🖥️ `{}` | 👤 `{}`", cfg.player_tag.trim(), pc, user)
+        format!(
+            "🎮 **{}** | 🖥️ `{}` | 👤 `{}` | 🔑 HWID `{}`",
+            cfg.player_tag.trim(),
+            pc,
+            user,
+            hwid_short
+        )
     }
 }
 
@@ -924,6 +950,48 @@ fn build_mouse_alert_embed(cfg: &AppConfig, m: &MouseAuditReport) -> Value {
             "color": 0xF97316,
             "fields": fields,
             "footer": { "text": format!("PC Check Pro v2.3 • {}", m.scanned_at) }
+        }]
+    })
+}
+
+fn build_macro_spam_embed(cfg: &AppConfig, a: &MacroSpamAlert) -> Value {
+    let color = if a.severity == Severity::Critical {
+        0xEF4444u32
+    } else {
+        0xF97316u32
+    };
+    let hold_str = match (a.avg_hold_ms, a.hold_stddev_ms) {
+        (Some(hm), Some(hs)) => format!("{:.1} ms (±{:.2} ms)", hm, hs),
+        _ => "Không đo".to_string(),
+    };
+    let src_str = if a.is_software_injected {
+        "GIẢ LẬP PHẦN MỀM (`SendInput / AHK`, hDevice=0)"
+    } else {
+        "Thiết bị phần cứng HID (Macro onboard / Driver)"
+    };
+    let bars_txt = a
+        .recent_intervals_ms
+        .iter()
+        .take(12)
+        .map(|v| format!("{:.0}ms", v))
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    json!({
+        "username": "PC Check Pro • Anti-Cheat",
+        "embeds": [{
+            "title": format!("⌨️ PHÁT HIỆN MACRO SPAM: {}!", a.key_name),
+            "description": format!("{}\n**Lý do:** {}", player_header(cfg), truncate(&a.detail, 400)),
+            "color": color,
+            "fields": [
+                { "name": "Loại vi phạm", "value": format!("**{}** (lần #{})", a.trigger_kind.label_vi(), a.repeat_hits), "inline": true },
+                { "name": "Tốc độ đỉnh", "value": format!("**{:.1} lần/giây**", a.peak_rate_per_sec), "inline": true },
+                { "name": "Khoảng cách nhịp", "value": format!("TB **{:.1} ms** | StdDev **±{:.2} ms** | MAD **±{:.2} ms** | Entropy **{:.2} bit**", a.avg_interval_ms, a.stddev_ms, a.mad_ms, a.entropy_bits), "inline": false },
+                { "name": "Thời gian giữ phím", "value": hold_str, "inline": true },
+                { "name": "Nguồn tín hiệu", "value": src_str, "inline": true },
+                { "name": "Chuỗi nhịp gần nhất", "value": if bars_txt.is_empty() { "N/A".to_string() } else { format!("`{}`", truncate(&bars_txt, 250)) }, "inline": false }
+            ],
+            "footer": { "text": format!("PC Check Pro v2.3 • {}", a.detected_at) }
         }]
     })
 }

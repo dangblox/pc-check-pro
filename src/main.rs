@@ -1,7 +1,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod anticheat_guard;
 mod config;
 mod deep_scanner;
+mod macro_detector;
 mod models;
 mod mouse_monitor;
 mod pe_analyzer;
@@ -86,6 +88,22 @@ fn main() {
         return;
     }
 
+    if args.iter().any(|a| a == "--test-macro-algo") {
+        let report = macro_detector::run_algorithm_self_test();
+        if let Ok(json) = serde_json::to_string_pretty(&report) {
+            let _ = fs::write("pc_check_macro_algo_result.json", json);
+        }
+        return;
+    }
+
+    if args.iter().any(|a| a == "--test-anticheat") {
+        let report = anticheat_guard::run_anticheat_self_test();
+        if let Ok(json) = serde_json::to_string_pretty(&report) {
+            let _ = fs::write("pc_check_anticheat_result.json", json);
+        }
+        return;
+    }
+
     if let Some(pos) = args.iter().position(|a| a == "--check-webhook") {
         if let Some(url) = args.get(pos + 1) {
             let st = webhook::check_webhook_once(url);
@@ -106,8 +124,8 @@ fn main() {
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("PC Check Pro v2.3 — Soi Sâu App, Chuột/Macro, Icon/Logo & Discord Webhook")
-            .with_inner_size([1260.0, 790.0])
+            .with_title("PC Check Pro v2.4 — Anti-Cheat, Soi Sâu App, Macro Phím/Chuột & Discord")
+            .with_inner_size([1220.0, 730.0])
             .with_min_inner_size([940.0, 600.0]),
         vsync: true,
         ..Default::default()
