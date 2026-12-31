@@ -67,6 +67,7 @@ pub enum PeCapability {
     PackedHighEntropy,
     RwxSection,
     SuspiciousExports,
+    ColorbotScreenCapture,
 }
 
 impl PeCapability {
@@ -85,6 +86,7 @@ impl PeCapability {
             PeCapability::PackedHighEntropy => "PACKED",
             PeCapability::RwxSection => "PE-RWX",
             PeCapability::SuspiciousExports => "HOOK-EXPORT",
+            PeCapability::ColorbotScreenCapture => "COLORBOT",
         }
     }
 
@@ -103,6 +105,7 @@ impl PeCapability {
             PeCapability::PackedHighEntropy => "Bị mã hóa / nén Packer (Entropy cao)",
             PeCapability::RwxSection => "Có section PE vừa Đọc-Ghi-Thực thi (RWX)",
             PeCapability::SuspiciousExports => "Xuất hàm nghi vấn Hook / Inject",
+            PeCapability::ColorbotScreenCapture => "Đọc màn hình kết hợp gửi chuột/phím (Colorbot / Triggerbot)",
         }
     }
 }
@@ -195,6 +198,8 @@ pub struct ProcessInfo {
     pub ppid: u32,
     pub name: String,
     pub path: String,
+    #[serde(default)]
+    pub command_line: String,
     pub path_accessible: bool,
     pub file_exists: bool,
     pub file_is_hidden_attr: bool,
@@ -288,7 +293,73 @@ pub struct SystemIntegrityInfo {
     pub test_signing_enabled: bool,
     pub debug_mode_enabled: bool,
     pub code_integrity_options: u32,
+    pub is_uefi: bool,
+    pub secure_boot_enabled: Option<bool>,
+    pub hvci_enabled: bool,
+    pub vbs_enabled: bool,
+    pub kernel_dma_protection: bool,
+    pub vulnerable_driver_blocklist: Option<bool>,
     pub notes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecentDriverInstall {
+    pub time_created: String,
+    pub service_name: String,
+    pub image_path: String,
+    pub service_type: String,
+    pub suspicious: bool,
+    pub reason: String,
+    pub severity: Severity,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecentClosedApp {
+    pub exe_name: String,
+    pub full_path: String,
+    pub executed_at: String,
+    pub minutes_ago: u64,
+    pub exists_on_disk: bool,
+    pub suspicious: bool,
+    pub reason: String,
+    pub severity: Severity,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HardwareCheatFinding {
+    pub kind: String,
+    pub device_name: String,
+    pub hardware_id: String,
+    pub port_name: String,
+    pub detail: String,
+    pub severity: Severity,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct HardwareAuditReport {
+    pub scanned_at: String,
+    pub duration_ms: u64,
+    pub findings: Vec<HardwareCheatFinding>,
+    pub total_pci_checked: usize,
+    pub total_serial_ports: usize,
+    pub dma_risk_count: usize,
+    pub serial_board_count: usize,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SessionProofInfo {
+    pub session_id: String,
+    pub match_code: String,
+    pub started_at: String,
+    pub uptime_secs: u64,
+    pub uptime_formatted: String,
+    pub peak_risk_score: u32,
+    pub watchdog_interruptions: u32,
+    pub apps_opened_count: u32,
+    pub apps_closed_count: u32,
+    pub proof_code: String,
+    pub last_heartbeat_sent_at: String,
+    pub total_heartbeats_sent: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -357,6 +428,10 @@ pub enum MacroTriggerKind {
     SoftwareInjected,
     MultiKeyComboMacro,
     FixedCoordinateClick,
+    UniformRandomizerMacro,
+    AimbotSnapTrigger,
+    ComboReplayFingerprint,
+    RoboticComboRhythm,
 }
 
 impl MacroTriggerKind {
@@ -366,8 +441,12 @@ impl MacroTriggerKind {
             MacroTriggerKind::RoboticRegularity => "NHỊP ĐỀU BẤT THƯỜNG (MACRO)",
             MacroTriggerKind::UltraShortMacroPulse => "XUNG NHẤN SIÊU NGẮN (MACRO)",
             MacroTriggerKind::SoftwareInjected => "GIẢ LẬP PHẦN MỀM (SendInput)",
-            MacroTriggerKind::MultiKeyComboMacro => "COMBO MACRO LẶP ĐỀU",
+            MacroTriggerKind::MultiKeyComboMacro => "COMBO MACRO LẶP NHỊP",
             MacroTriggerKind::FixedCoordinateClick => "CLICK TỌA ĐỘ CỐ ĐỊNH (AUTO-CLICK)",
+            MacroTriggerKind::UniformRandomizerMacro => "MACRO RANDOMIZER GIẢ NGƯỜI",
+            MacroTriggerKind::AimbotSnapTrigger => "AIMBOT SNAP / FLICK PHI VẬT LÝ",
+            MacroTriggerKind::ComboReplayFingerprint => "TỔ HỢP PHÍM LẶP Y HỆT NHỊP (MACRO 1 NÚT)",
+            MacroTriggerKind::RoboticComboRhythm => "TỔ HỢP PHÍM ĐỀU VÔ LÝ / XẢ SIÊU TỐC",
         }
     }
 }
@@ -411,12 +490,25 @@ pub struct LiveKeyTelemetry {
     pub recent_intervals_ms: Vec<f32>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LiveComboTelemetry {
+    pub sequence_label: String,
+    pub step_count: usize,
+    pub actions_per_sec: f64,
+    pub avg_step_ms: f64,
+    pub rhythm_stddev_ms: f64,
+    pub severity: Severity,
+    pub status_text: String,
+    pub recent_intervals_ms: Vec<f32>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct MacroMonitorSnapshot {
     pub active: bool,
     pub hook_ready: bool,
     pub status_note: String,
     pub live_key: Option<LiveKeyTelemetry>,
+    pub live_combo: Option<LiveComboTelemetry>,
     pub alerts: Vec<MacroSpamAlert>,
     pub total_alerts_count: usize,
     pub critical_alerts_count: usize,
@@ -433,6 +525,9 @@ pub struct DeepScanResult {
     pub system_integrity: SystemIntegrityInfo,
     pub process_findings: Vec<DeepProcessFinding>,
     pub memory_rewrite_binaries_count: usize,
+    pub recent_driver_installs: Vec<RecentDriverInstall>,
+    pub recent_closed_apps: Vec<RecentClosedApp>,
+    pub hardware_report: HardwareAuditReport,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -564,19 +659,49 @@ pub struct SelfIntegrityStatus {
     pub text_size: usize,
     pub text_crc32: u32,
     pub text_sha256_short: String,
+    pub exe_sha256_short: String,
     pub text_intact: bool,
     pub loader_apis_clean: bool,
     pub debugger_detected: bool,
     pub hw_breakpoint_detected: bool,
     pub watchdog_healthy: bool,
+    pub clock_tamper_detected: bool,
+    pub dacl_hardened: bool,
+    pub exe_delete_locked: bool,
     pub unsigned_injected_dlls: Vec<String>,
     pub last_checked_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RobloxGuardEvent {
+    pub timestamp: String,
+    pub kind: String, // "CHẶN TIÊM RAM/DLL", "CHẶN LUA EXECUTOR", "PHÁT HIỆN DLL LẠ TRONG ROBLOX"
+    pub target_roblox_pid: u32,
+    pub attacker_pid: u32,
+    pub attacker_name: String,
+    pub attacker_path: String,
+    pub blocked_and_killed: bool,
+    pub detail: String,
+    pub severity: Severity,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RobloxGuardSnapshot {
+    pub active: bool,
+    pub roblox_running: bool,
+    pub roblox_pids: Vec<u32>,
+    pub baseline_dll_count: usize,
+    pub total_blocked_count: u32,
+    pub total_dll_alerts: u32,
+    pub last_scan_at: String,
+    pub events: Vec<RobloxGuardEvent>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AntiCheatSnapshot {
     pub hwid: HwidInfo,
     pub integrity: SelfIntegrityStatus,
+    pub session: SessionProofInfo,
     pub risk_score: u32,
     pub risk_tier: RiskTier,
     pub risk_breakdown: Vec<(String, u32)>,
@@ -595,6 +720,7 @@ impl Default for AntiCheatSnapshot {
                 watchdog_healthy: true,
                 ..Default::default()
             },
+            session: SessionProofInfo::default(),
             risk_score: 0,
             risk_tier: RiskTier::Clean,
             risk_breakdown: Vec::new(),
@@ -623,6 +749,8 @@ pub struct AppConfig {
     pub auto_scan: bool,
     pub scan_interval_secs: u64,
     pub discord_invite_url: String,
+    pub match_code: String,
+    pub session_heartbeat_mins: u64,
 }
 
 impl Default for AppConfig {
@@ -643,6 +771,8 @@ impl Default for AppConfig {
             auto_scan: true,
             scan_interval_secs: 3,
             discord_invite_url: String::from("https://discord.com/invite/TvGdRvbGvY"),
+            match_code: String::new(),
+            session_heartbeat_mins: 3,
         }
     }
 }

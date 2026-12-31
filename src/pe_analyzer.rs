@@ -255,6 +255,10 @@ pub fn analyze_bytes(data: &[u8], full_file_size: u64) -> PeAnalysis {
         &mut matched_strings_set,
     );
 
+    // 4. Compiled Script / Single-File Bundler Detection (Ahk2Exe, AutoIt, PyInstaller, .NET Obfuscators!)
+    // Catches single-file macros/colorbots/cheats that hide all Win32 APIs outside the main PE Import Table!
+    detect_compiled_script_and_bundlers(data, &mut caps_set, &mut matched_strings_set, &mut result.packed_sections);
+
     let mut capabilities: Vec<PeCapability> = caps_set.into_iter().collect();
     capabilities.sort_by_key(|c| *c as u8);
 
@@ -505,6 +509,16 @@ const H_NT_QIP: u64 = fnv1a_lower(b"NtQueryInformationProcess");
 const H_LLA: u64 = fnv1a_lower(b"LoadLibraryA");
 const H_LLW: u64 = fnv1a_lower(b"LoadLibraryW");
 
+// Screen-capture & Serial COM APIs for Colorbot / Triggerbot detection
+const H_BITBLT: u64 = fnv1a_lower(b"BitBlt");
+const H_GETDIBITS: u64 = fnv1a_lower(b"GetDIBits");
+const H_GETPIXEL: u64 = fnv1a_lower(b"GetPixel");
+const H_DXGI_FAC: u64 = fnv1a_lower(b"CreateDXGIFactory1");
+const H_PRINTWND: u64 = fnv1a_lower(b"PrintWindow");
+const H_SETCOMM: u64 = fnv1a_lower(b"SetCommState");
+const H_DUP_OUT: u64 = fnv1a_lower(b"DuplicateOutput");
+const H_ACQ_FRM: u64 = fnv1a_lower(b"AcquireNextFrame");
+
 fn classify_api_list(
     funcs: &[String],
     caps: &mut HashSet<PeCapability>,
@@ -516,13 +530,18 @@ fn classify_api_list(
     let mut has_read_mem = false;
     let mut has_load_lib = false;
     let mut has_set_win_hook = false;
-    let mut has_mouse_or_sendinput = false;
+    let mut has_sendinput = false;
+    let mut has_mouse_event = false;
+    let mut has_keybd_event = false;
     let mut has_get_async_key = false;
     let mut has_set_cursor = false;
     let mut has_layered = false;
     let mut has_dwm_extend = false;
     let mut has_create_service = false;
     let mut has_device_io = false;
+    let mut has_pixel_read = false;
+    let mut has_bitblt = false;
+    let mut has_serial_comm = false;
     let mut anti_debug_hits = 0u32;
 
     for f in funcs {
@@ -575,8 +594,16 @@ fn classify_api_list(
                     caps.insert(PeCapability::DirectSyscall);
                 }
             }
-            H_SI | H_ME | H_KE => {
-                has_mouse_or_sendinput = true;
+            H_SI => {
+                has_sendinput = true;
+                matched_apis.insert(f.clone());
+            }
+            H_ME => {
+                has_mouse_event = true;
+                matched_apis.insert(f.clone());
+            }
+            H_KE => {
+                has_keybd_event = true;
                 matched_apis.insert(f.clone());
             }
             H_SWHA | H_SWHW => {
@@ -606,10 +633,18 @@ fn classify_api_list(
             }
             H_IDP => anti_debug_hits += 1,
             H_LLA | H_LLW => has_load_lib = true,
+            H_GETDIBITS | H_GETPIXEL | H_DXGI_FAC => {
+                has_pixel_read = true;
+            }
+            H_BITBLT | H_PRINTWND => {
+                has_bitblt = true;
+            }
+            H_SETCOMM => has_serial_comm = true,
             _ => {}
         }
     }
 
+    let has_mouse_or_sendinput = has_sendinput || has_mouse_event || has_keybd_event;
     if has_open_proc && (has_write_mem || has_read_mem || has_virtual_alloc_ex) {
         matched_apis.insert("OpenProcess".to_string());
     }
@@ -620,6 +655,15 @@ fn classify_api_list(
         || (has_set_win_hook && has_mouse_or_sendinput)
     {
         caps.insert(PeCapability::InputHookMacro);
+    }
+    // High-precision Colorbot/Pixelbot rule: requires actual pixel-read API (GetPixel/GetDIBits/DXGI)
+    // OR BitBlt specifically paired with mouse_event + hotkey polling (avoids false positives on normal GDI GUI apps like EVKey/ShareX!)
+    let real_colorbot = (has_pixel_read && (has_mouse_event || has_serial_comm))
+        || (has_pixel_read && has_sendinput && (has_get_async_key || has_set_cursor))
+        || (has_bitblt && has_mouse_event && has_get_async_key);
+    if real_colorbot {
+        matched_apis.insert("ScreenCapture+Input/COM".to_string());
+        caps.insert(PeCapability::ColorbotScreenCapture);
     }
     if has_dwm_extend && has_layered {
         matched_apis.insert("DwmOverlay".to_string());
@@ -717,10 +761,31 @@ fn check_token_hash(
             matched_apis.insert(String::from_utf8_lossy(slice).to_string());
             return;
         }
+        H_DUP_OUT | H_ACQ_FRM => {
+            if caps.contains(&PeCapability::InputHookMacro) {
+                caps.insert(PeCapability::ColorbotScreenCapture);
+                matched_apis.insert(String::from_utf8_lossy(slice).to_string());
+            }
+            return;
+        }
         _ => {}
     }
 
-    // Specific game-hack / BYOVD / injector tokens (hashed at compile time!)
+    const COLORBOT_TOKEN_HASHES: &[u64] = &[
+        fnv1a_lower(b"colorbot"),
+        fnv1a_lower(b"kmboxnet"),
+        fnv1a_lower(b"kmbox_net"),
+        fnv1a_lower(b"makcu"),
+        fnv1a_lower(b"coloraim"),
+        fnv1a_lower(b"purpleaim"),
+    ];
+    if COLORBOT_TOKEN_HASHES.contains(&h) {
+        caps.insert(PeCapability::ColorbotScreenCapture);
+        matched_strings.insert(String::from_utf8_lossy(slice).to_string());
+        return;
+    }
+
+    // Specific game-hack / BYOVD / injector / Lua / Python-cheat tokens (hashed at compile time!)
     const GAME_HACK_HASHES: &[u64] = &[
         fnv1a_lower(b"worldtoscreen"),
         fnv1a_lower(b"dwviewmatrix"),
@@ -730,6 +795,7 @@ fn check_token_hash(
         fnv1a_lower(b"getboneposition"),
         fnv1a_lower(b"aobscan"),
         fnv1a_lower(b"patternscan"),
+        fnv1a_lower(b"sigscan"),
         fnv1a_lower(b"silentaim"),
         fnv1a_lower(b"triggerbot"),
         fnv1a_lower(b"aimassist"),
@@ -755,6 +821,27 @@ fn check_token_hash(
         fnv1a_lower(b"robloxplayerbeta"),
         fnv1a_lower(b"il2cpp_domain_get"),
         fnv1a_lower(b"mono_get_root_domain"),
+        fnv1a_lower(b"pydirectinput"),
+        fnv1a_lower(b"pyautogui"),
+        fnv1a_lower(b"pymem"),
+        fnv1a_lower(b"d3d11hook"),
+        fnv1a_lower(b"kierohook"),
+        fnv1a_lower(b"hellsgate"),
+        fnv1a_lower(b"halosgate"),
+        fnv1a_lower(b"tartarusgate"),
+    ];
+
+    // .NET & Native Obfuscator markers (commonly used to disguise C#/C++ cheats & loaders!)
+    const OBFUSCATOR_HASHES: &[u64] = &[
+        fnv1a_lower(b"confuserex"),
+        fnv1a_lower(b"confuser.core"),
+        fnv1a_lower(b"babelattribute"),
+        fnv1a_lower(b"smartassembly"),
+        fnv1a_lower(b"eazfuscator"),
+        fnv1a_lower(b"dotfuscator"),
+        fnv1a_lower(b"obfuscar"),
+        fnv1a_lower(b"vmprotect"),
+        fnv1a_lower(b"themida"),
     ];
 
     const INJECT_TOKEN_HASHES: &[u64] = &[
@@ -784,6 +871,58 @@ fn check_token_hash(
     } else if BYOVD_TOKEN_HASHES.contains(&h) {
         caps.insert(PeCapability::DriverLoadByovd);
         matched_strings.insert(String::from_utf8_lossy(slice).to_string());
+    } else if OBFUSCATOR_HASHES.contains(&h) {
+        caps.insert(PeCapability::PackedHighEntropy);
+        matched_strings.insert(format!("Obfuscator:{}", String::from_utf8_lossy(slice)));
+    }
+}
+
+/// Detects compiled script executables (AutoHotkey Ahk2Exe, AutoIt3, PyInstaller single-file)
+/// even when completely renamed and stripped of standard Win32 imports!
+fn detect_compiled_script_and_bundlers(
+    data: &[u8],
+    caps: &mut HashSet<PeCapability>,
+    matched_strings: &mut HashSet<String>,
+    packed_sections: &mut Vec<String>,
+) {
+    // 1. Compiled AutoHotkey (Ahk2Exe embeds ">AUTOHOTKEY SCRIPT<" in RT_RCDATA — ASCII or UTF-16LE!)
+    let ahk_ascii = b">AUTOHOTKEY SCRIPT<";
+    let ahk_utf16: [u8; 38] = [
+        b'>', 0, b'A', 0, b'U', 0, b'T', 0, b'O', 0, b'H', 0, b'O', 0, b'T', 0, b'K', 0, b'E', 0,
+        b'Y', 0, b' ', 0, b'S', 0, b'C', 0, b'R', 0, b'I', 0, b'P', 0, b'T', 0, b'<', 0,
+    ];
+    let head = &data[..data.len().min(3 * 1024 * 1024)];
+    if head.windows(ahk_ascii.len()).any(|w| w == ahk_ascii)
+        || head.windows(ahk_utf16.len()).any(|w| w == ahk_utf16)
+    {
+        caps.insert(PeCapability::InputHookMacro);
+        caps.insert(PeCapability::GameHackStrings);
+        matched_strings.insert("Ahk2Exe_Compiled_Macro".to_string());
+    }
+
+    // 2. Compiled AutoIt3 script (`AU3!EA06` signature)
+    let au3_sig = b"AU3!EA06";
+    let tail_start = data.len().saturating_sub(2 * 1024 * 1024);
+    if data[tail_start..].windows(au3_sig.len()).any(|w| w == au3_sig) {
+        caps.insert(PeCapability::InputHookMacro);
+        matched_strings.insert("AutoIt3_Compiled_Script".to_string());
+    }
+
+    // 3. PyInstaller single-file archive magic (`MEI\x0c\x0b\x0a\x0b\x0e` at archive cookie near EOF)
+    let pyi_magic: [u8; 8] = [b'M', b'E', b'I', 0x0C, 0x0B, 0x0A, 0x0B, 0x0E];
+    let pyi_scan_start = data.len().saturating_sub(65536);
+    if data[pyi_scan_start..]
+        .windows(pyi_magic.len())
+        .any(|w| w == pyi_magic)
+        || head
+            .windows(18)
+            .any(|w| w == b"pyi-runtime-tmpdir")
+    {
+        caps.insert(PeCapability::PackedHighEntropy);
+        matched_strings.insert("PyInstaller_Bundle".to_string());
+        if !packed_sections.iter().any(|s| s == "PyInstaller") {
+            packed_sections.push("PyInstaller".to_string());
+        }
     }
 }
 
@@ -882,6 +1021,9 @@ fn score_pe_capabilities(
     if has(PeCapability::InputHookMacro) {
         score += 18;
     }
+    if has(PeCapability::ColorbotScreenCapture) {
+        score += 38;
+    }
     if has(PeCapability::GameHackStrings) {
         score += 28 + (matched_strings.len().min(6) as u32) * 12;
     }
@@ -945,6 +1087,9 @@ fn build_summary(pe: &PeAnalysis) -> String {
     }
     if pe.capabilities.contains(&PeCapability::OverlayStreamProof) {
         parts.push("Overlay / Chống quay màn hình");
+    }
+    if pe.capabilities.contains(&PeCapability::ColorbotScreenCapture) {
+        parts.push("Colorbot / Đọc màn hình + Tự điều khiển chuột");
     }
     if pe.capabilities.contains(&PeCapability::InputHookMacro) {
         parts.push("Macro / Giả lập chuột phím");

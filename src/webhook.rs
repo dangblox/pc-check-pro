@@ -1,6 +1,6 @@
 use crate::models::{
-    AppConfig, DeepScanResult, MacroSpamAlert, MouseAuditReport, ProcessInfo, ScanSnapshot,
-    Severity, WebhookHealthState, WebhookLogEntry, WebhookStatus,
+    AntiCheatSnapshot, AppConfig, DeepScanResult, MacroSpamAlert, MouseAuditReport, ProcessInfo,
+    RobloxGuardEvent, ScanSnapshot, Severity, WebhookHealthState, WebhookLogEntry, WebhookStatus,
 };
 use crate::win_api::{get_computer_and_user, set_thread_low_priority, to_wide_null};
 use chrono::Local;
@@ -31,10 +31,18 @@ pub enum WebhookCommand {
     NotifyDeepScan(DeepScanResult),
     NotifyMouseAlert(MouseAuditReport),
     NotifyMacroSpam(MacroSpamAlert),
+    NotifyRobloxGuardBlock(RobloxGuardEvent),
+    SendSessionProof {
+        anticheat: AntiCheatSnapshot,
+        deep: Option<DeepScanResult>,
+        game: Option<String>,
+        is_periodic: bool,
+    },
     NotifySession {
         started: bool,
         is_admin: bool,
         game: Option<String>,
+        build_sha: String,
     },
     SendFullReport {
         snapshot: ScanSnapshot,
@@ -44,6 +52,7 @@ pub enum WebhookCommand {
     Shutdown {
         send_close_notice: bool,
         is_admin: bool,
+        build_sha: String,
     },
 }
 
@@ -89,6 +98,7 @@ impl WebhookController {
         self.logs.lock().map(|l| l.clone()).unwrap_or_default()
     }
 
+    #[allow(dead_code)]
     pub fn clear_logs(&self) {
         if let Ok(mut l) = self.logs.lock() {
             l.clear();
@@ -192,19 +202,26 @@ fn worker_loop(
                     }
                 }
                 WebhookCommand::NotifyDeepScan(deep) => {
-                    if cfg.webhook_enabled && cfg.notify_deep_scan_findings && !cfg.webhook_url.is_empty() {
+                    if !cfg.webhook_url.is_empty() {
+                        let has_susp_hw = !deep.hardware_report.findings.is_empty();
+                        let has_susp_7045 = deep.recent_driver_installs.iter().any(|r| r.suspicious);
+                        let has_susp_bam = deep.recent_closed_apps.iter().any(|b| b.severity >= Severity::High);
                         if !deep.handle_threats.is_empty()
                             || !deep.suspicious_drivers.is_empty()
                             || !deep.process_findings.is_empty()
+                            || has_susp_hw
+                            || has_susp_7045
+                            || has_susp_bam
                             || deep.system_integrity.test_signing_enabled
                             || deep.system_integrity.debug_mode_enabled
                         {
                             let payload = build_deep_scan_embed(&cfg, &deep);
                             let summary = format!(
-                                "Quét sâu: {} handle, {} driver, {} PE/RAM",
+                                "Quét sâu: {} handle, {} driver, {} PE/RAM, {} phần cứng",
                                 deep.handle_threats.len(),
                                 deep.suspicious_drivers.len(),
-                                deep.process_findings.len()
+                                deep.process_findings.len(),
+                                deep.hardware_report.findings.len()
                             );
                             send_discord_payload(&cfg, "Cảnh Báo Quét Sâu", &summary, &payload, &status, &logs);
                         }
@@ -235,13 +252,53 @@ fn worker_loop(
                         send_discord_payload(&cfg, "Phát Hiện Macro Spam", &summary, &payload, &status, &logs);
                     }
                 }
+                WebhookCommand::NotifyRobloxGuardBlock(ev) => {
+                    if !cfg.webhook_url.is_empty() {
+                        let payload = build_roblox_guard_embed(&cfg, &ev);
+                        let summary = format!(
+                            "Roblox Guard [{}]: {} (PID {})",
+                            ev.kind, ev.attacker_name, ev.attacker_pid
+                        );
+                        send_discord_payload(&cfg, "Roblox Guard Chặn Tiêm", &summary, &payload, &status, &logs);
+                    }
+                }
+                WebhookCommand::SendSessionProof {
+                    anticheat,
+                    deep,
+                    game,
+                    is_periodic,
+                } => {
+                    if !cfg.webhook_url.is_empty() && (!is_periodic || cfg.webhook_enabled) {
+                        let payload = build_session_proof_embed(
+                            &cfg,
+                            &anticheat,
+                            deep.as_ref(),
+                            game.as_deref(),
+                            is_periodic,
+                        );
+                        let ev = if is_periodic {
+                            "Chốt Phiên Định Kỳ"
+                        } else {
+                            "Bằng Chứng Phiên Thi Đấu"
+                        };
+                        let summary = format!(
+                            "{} | Uptime {} | Risk {}/100 (Peak {})",
+                            anticheat.session.session_id,
+                            anticheat.session.uptime_formatted,
+                            anticheat.risk_score,
+                            anticheat.session.peak_risk_score
+                        );
+                        send_discord_payload(&cfg, ev, &summary, &payload, &status, &logs);
+                    }
+                }
                 WebhookCommand::NotifySession {
                     started,
                     is_admin,
                     game,
+                    build_sha,
                 } => {
                     if cfg.webhook_enabled && cfg.notify_session_events && !cfg.webhook_url.is_empty() {
-                        let payload = build_session_embed(&cfg, started, is_admin, game.as_deref());
+                        let payload = build_session_embed(&cfg, started, is_admin, game.as_deref(), &build_sha);
                         let ev = if started { "Mở PC Check" } else { "Đóng PC Check" };
                         send_discord_payload(&cfg, ev, ev, &payload, &status, &logs);
                     }
@@ -262,13 +319,14 @@ fn worker_loop(
                 WebhookCommand::Shutdown {
                     send_close_notice,
                     is_admin,
+                    build_sha,
                 } => {
                     if send_close_notice
                         && cfg.webhook_enabled
                         && cfg.notify_session_events
                         && !cfg.webhook_url.is_empty()
                     {
-                        let payload = build_session_embed(&cfg, false, is_admin, None);
+                        let payload = build_session_embed(&cfg, false, is_admin, None, &build_sha);
                         send_discord_payload(
                             &cfg,
                             "Đóng PC Check",
@@ -301,6 +359,15 @@ fn worker_loop(
             last_health_check = Instant::now();
         }
     }
+}
+
+/// Fast offline URL format validation for pre-match gate
+pub fn is_valid_webhook_format(url: &str) -> bool {
+    let trimmed = url.trim();
+    let Some(parsed) = parse_https_url(trimmed) else {
+        return false;
+    };
+    is_discord_webhook_path(&parsed.host, &parsed.path)
 }
 
 /// Validates URL format and performs an HTTP GET to verify the Discord Webhook is alive
@@ -591,27 +658,33 @@ fn build_test_embed(cfg: &AppConfig) -> Value {
         "embeds": [{
             "title": "✅ Kết nối Discord Webhook thành công!",
             "description": format!(
-                "{}\n\nPC Check Pro đang giám sát mở app mới, phân tích PE Rewrite-Memory & kiểm tra Webhook liên tục mỗi **{} giây**.",
+                "{}\n\nPC Check Pro v2.6 đang giám sát mở app mới, Macro thông minh, Roblox Guard & chốt Bằng Chứng Phiên mỗi **{} phút**.",
                 player_header(cfg),
-                cfg.webhook_check_interval_secs
+                cfg.session_heartbeat_mins
             ),
             "color": 0x22C55E,
-            "footer": { "text": format!("PC Check Pro v2.0 • {}", now_full()) }
+            "footer": { "text": format!("PC Check Pro v2.6 • {}", now_full()) }
         }]
     })
 }
 
-fn build_session_embed(cfg: &AppConfig, started: bool, is_admin: bool, game: Option<&str>) -> Value {
+fn build_session_embed(
+    cfg: &AppConfig,
+    started: bool,
+    is_admin: bool,
+    game: Option<&str>,
+    build_sha: &str,
+) -> Value {
     let (title, color, desc) = if started {
         (
-            "🟢 BẮT ĐẦU GIÁM SÁT — PC Check Pro đã mở",
+            "🟢 BẮT ĐẦU GIÁM SÁT GIẢI ĐẤU — PC Check Pro v2.6",
             0x3B82F6,
             format!(
-                "{}\n🛡️ Quyền chạy: **{}**\n🎮 Game đang mở: **{}**\n⚡ Chế độ mượt chơi game: **{}**",
+                "{}\n🔐 Build SHA-256: **`{}`**\n🛡️ Quyền chạy: **{}** | 🎮 Game: **{}**",
                 player_header(cfg),
-                if is_admin { "Administrator (Quét sâu)" } else { "User thường" },
-                game.unwrap_or("Chưa phát hiện"),
-                if cfg.game_mode { "BẬT (Siêu mượt)" } else { "Tiêu chuẩn" }
+                if build_sha.is_empty() { "-" } else { build_sha },
+                if is_admin { "Administrator" } else { "User" },
+                game.unwrap_or("Đang chờ mở game"),
             ),
         )
     } else {
@@ -619,8 +692,9 @@ fn build_session_embed(cfg: &AppConfig, started: bool, is_admin: bool, game: Opt
             "🔴 CẢNH BÁO — Người dùng đã ĐÓNG PC Check Pro!",
             0xEF4444,
             format!(
-                "{}\n⚠️ Phần mềm PC Check Pro vừa bị tắt. Nếu đang trong trận đấu, hãy yêu cầu người chơi mở lại ngay!",
-                player_header(cfg)
+                "{}\n🔐 Build SHA-256: `{}`\n⚠️ Phần mềm PC Check Pro vừa bị tắt giữa phiên thi đấu!",
+                player_header(cfg),
+                if build_sha.is_empty() { "-" } else { build_sha },
             ),
         )
     };
@@ -631,7 +705,7 @@ fn build_session_embed(cfg: &AppConfig, started: bool, is_admin: bool, game: Opt
             "title": title,
             "description": desc,
             "color": color,
-            "footer": { "text": format!("PC Check Pro v2.0 • {}", now_full()) }
+            "footer": { "text": format!("PC Check Pro v2.6 • {}", now_full()) }
         }]
     })
 }
@@ -996,6 +1070,127 @@ fn build_macro_spam_embed(cfg: &AppConfig, a: &MacroSpamAlert) -> Value {
     })
 }
 
+fn build_session_proof_embed(
+    cfg: &AppConfig,
+    ac: &AntiCheatSnapshot,
+    deep: Option<&DeepScanResult>,
+    game: Option<&str>,
+    is_periodic: bool,
+) -> Value {
+    let color: u32 = if ac.session.peak_risk_score >= 90 || ac.risk_score >= 90 {
+        0xEF4444
+    } else if ac.session.peak_risk_score >= 61 {
+        0xF97316
+    } else if ac.session.peak_risk_score >= 30 {
+        0xF59E0B
+    } else {
+        0x22C55E
+    };
+
+    let shield_txt = if let Some(d) = deep {
+        let sb = match d.system_integrity.secure_boot_enabled {
+            Some(true) => "BẬT ✅",
+            Some(false) => "TẮT ⚠️",
+            None => "Không rõ",
+        };
+        let hvci = if d.system_integrity.hvci_enabled { "BẬT ✅" } else { "TẮT ⚠️" };
+        let blk = match d.system_integrity.vulnerable_driver_blocklist {
+            Some(true) => "BẬT ✅",
+            Some(false) => "TẮT ❌",
+            None => "Mặc định",
+        };
+        let hw = if d.hardware_report.dma_risk_count > 0 {
+            format!("❌ PHÁT HIỆN {} PCIe DMA/FPGA!", d.hardware_report.dma_risk_count)
+        } else if d.hardware_report.serial_board_count > 0 {
+            format!("⚠️ {} cổng Serial/COM/KMBox", d.hardware_report.serial_board_count)
+        } else {
+            "Sạch ✅".to_string()
+        };
+        format!(
+            "• Secure Boot: **{}** | HVCI: **{}** | Driver Blocklist: **{}**\n• Phần cứng DMA/COM: **{}**\n• Driver 24h (7045): **{}** nghi vấn | App vừa đóng (BAM): **{}** nghi vấn",
+            sb,
+            hvci,
+            blk,
+            hw,
+            d.recent_driver_installs.iter().filter(|x| x.suspicious).count(),
+            d.recent_closed_apps.iter().filter(|x| x.suspicious).count(),
+        )
+    } else {
+        "Đang tổng hợp dữ liệu quét sâu...".to_string()
+    };
+
+    let match_line = if ac.session.match_code.is_empty() {
+        "Chưa đặt".to_string()
+    } else {
+        format!("`{}`", ac.session.match_code)
+    };
+    let title = if is_periodic {
+        "⏱️ CHỐT PHIÊN THI ĐẤU ĐỊNH KỲ (UPTIME HEARTBEAT)"
+    } else {
+        "🏆 BẰNG CHỨNG PHIÊN THI ĐẤU — PC CHECK PRO v2.6"
+    };
+
+    let tamper_line = format!(
+        "• Build SHA-256: **`{}`**\n• Tự bảo vệ: `.text={}` | `DACL={}` | `FileLock={}` | `Clock={}`",
+        if ac.integrity.exe_sha256_short.is_empty() { "-" } else { &ac.integrity.exe_sha256_short },
+        if ac.integrity.text_intact { "OK ✅" } else { "PATCHED ❌" },
+        if ac.integrity.dacl_hardened { "BẬT ✅" } else { "OFF" },
+        if ac.integrity.exe_delete_locked { "BẬT ✅" } else { "OFF" },
+        if ac.integrity.clock_tamper_detected { "BỊ CHỈNH GIỜ ❌" } else { "OK ✅" }
+    );
+
+    json!({
+        "username": "PC Check Pro • Anti-Cheat",
+        "embeds": [{
+            "title": title,
+            "description": format!(
+                "{}\n🔑 Mã xác thực phiên: **`{}`**",
+                player_header(cfg),
+                ac.session.proof_code
+            ),
+            "color": color,
+            "fields": [
+                {
+                    "name": "📋 Thông tin Phiên (Chống tắt/mở lại giữa trận)",
+                    "value": format!(
+                        "• Session ID: **`{}`** | Mã trận: {}\n• Bắt đầu lúc: **{}** | Chạy liên tục (Uptime): **`{}`**\n• Game: **{}** | Mở/Đóng app: **+{} / -{}** | Watchdog ngắt: **{}**",
+                        ac.session.session_id,
+                        match_line,
+                        ac.session.started_at,
+                        ac.session.uptime_formatted,
+                        game.unwrap_or("Chưa phát hiện"),
+                        ac.session.apps_opened_count,
+                        ac.session.apps_closed_count,
+                        ac.session.watchdog_interruptions
+                    ),
+                    "inline": false
+                },
+                {
+                    "name": "🔐 Xác thực Bản Gốc & Chống Chỉnh Sửa",
+                    "value": tamper_line,
+                    "inline": false
+                },
+                {
+                    "name": "📊 Điểm Rủi Ro (Risk Score)",
+                    "value": format!(
+                        "• Hiện tại: **{}/100** ({})\n• **Đỉnh trong phiên (Peak): {}/100**",
+                        ac.risk_score,
+                        ac.risk_tier.label_vi(),
+                        ac.session.peak_risk_score
+                    ),
+                    "inline": false
+                },
+                {
+                    "name": "🛡️ Lá chắn Kernel, Phần cứng DMA/COM & Dấu vết",
+                    "value": shield_txt,
+                    "inline": false
+                }
+            ],
+            "footer": { "text": format!("PC Check Pro v2.6 • {} • Proof {}", now_full(), ac.session.proof_code) }
+        }]
+    })
+}
+
 fn build_full_report_embed(
     cfg: &AppConfig,
     snap: &ScanSnapshot,
@@ -1091,7 +1286,37 @@ fn build_full_report_embed(
             ),
             "color": if is_clean { 0x22C55E } else { 0xDC2626 },
             "fields": fields,
-            "footer": { "text": format!("PC Check Pro v2.1 • Quét lúc {}", snap.scanned_at) }
+            "footer": { "text": format!("PC Check Pro v2.6 • Quét lúc {}", snap.scanned_at) }
+        }]
+    })
+}
+
+fn build_roblox_guard_embed(cfg: &AppConfig, ev: &RobloxGuardEvent) -> Value {
+    json!({
+        "username": "PC Check Pro • Roblox Guard",
+        "embeds": [{
+            "title": format!("🛡️ ROBLOX GUARD: {}", ev.kind),
+            "description": format!(
+                "{}\n\n**Chi tiết:** {}",
+                player_header(cfg),
+                ev.detail
+            ),
+            "color": 0xDC2626,
+            "fields": [
+                {
+                    "name": "🎯 Đối tượng bị chặn / phát hiện",
+                    "value": format!(
+                        "• Tên: `{}` (PID `{}`)\n• Đường dẫn: `{}`\n• Roblox PID: `{}`\n• Xử lý: **{}**",
+                        ev.attacker_name,
+                        ev.attacker_pid,
+                        if ev.attacker_path.is_empty() { "-" } else { &ev.attacker_path },
+                        ev.target_roblox_pid,
+                        if ev.blocked_and_killed { "ĐÃ ĐÓNG TIẾN TRÌNH NGAY LẬP TỨC" } else { "Đã ghi nhận cảnh báo ĐỎ" }
+                    ),
+                    "inline": false
+                }
+            ],
+            "footer": { "text": format!("PC Check Pro v2.6 • Roblox Active Guard • {}", ev.timestamp) }
         }]
     })
 }
@@ -1153,7 +1378,7 @@ fn winhttp_request(
     json_body: Option<&[u8]>,
 ) -> Result<(u16, String), String> {
     unsafe {
-        let ua = to_wide_null("PC-Check-Pro/2.0");
+        let ua = to_wide_null("PC-Check-Pro/2.6");
         let h_session = WinHttpOpen(
             PCWSTR(ua.as_ptr()),
             WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,

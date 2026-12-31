@@ -150,6 +150,7 @@ pub fn capability_vi_short(cap: PeCapability) -> &'static str {
         PeCapability::PackedHighEntropy => "MÃ HÓA / NÉN",
         PeCapability::RwxSection => "VÙNG NHỚ RWX",
         PeCapability::SuspiciousExports => "HÀM HOOK",
+        PeCapability::ColorbotScreenCapture => "COLORBOT",
     }
 }
 
@@ -274,7 +275,7 @@ pub fn sidebar_nav_item(
     badge_count: Option<(usize, bool)>,
 ) -> bool {
     let width = ui.available_width();
-    let height = 29.0;
+    let height = 36.0;
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
 
     if ui.is_rect_visible(rect) {
@@ -363,9 +364,52 @@ pub fn filter_pill(ui: &mut egui::Ui, selected: bool, label: &str) -> bool {
 }
 
 pub fn page_header(ui: &mut egui::Ui, title: &str, subtitle: &str) {
-    ui.label(RichText::new(title).strong().size(20.0).color(TEXT_PRIMARY));
-    ui.label(RichText::new(subtitle).size(12.5).color(TEXT_MUTED));
-    ui.add_space(10.0);
+    ui.label(RichText::new(title).strong().size(19.5).color(TEXT_PRIMARY));
+    if !subtitle.is_empty() {
+        ui.label(RichText::new(subtitle).size(12.0).color(TEXT_MUTED));
+    }
+    ui.add_space(8.0);
+}
+
+/// Clean segmented sub-tab pill inside a main page (reduces clutter by splitting long pages into 2-3 calm views)
+pub fn subtab_pill(
+    ui: &mut egui::Ui,
+    selected: bool,
+    label: &str,
+    badge: Option<(usize, bool)>,
+) -> bool {
+    let text = match badge {
+        Some((n, _)) if n > 0 => format!("{} ({})", label, n),
+        _ => label.to_string(),
+    };
+    let (fill, fg, stroke) = if selected {
+        (
+            Color32::from_rgb(29, 63, 128),
+            Color32::WHITE,
+            Stroke::new(1.0_f32, ACCENT_BLUE),
+        )
+    } else if matches!(badge, Some((n, true)) if n > 0) {
+        (
+            Color32::from_rgb(48, 22, 28),
+            DANGER_FG,
+            Stroke::new(1.0_f32, Color32::from_rgb(127, 29, 29)),
+        )
+    } else {
+        (
+            Color32::from_rgb(20, 28, 43),
+            TEXT_SECONDARY,
+            Stroke::new(1.0_f32, BORDER_SUBTLE),
+        )
+    };
+    ui.add(
+        egui::Button::new(RichText::new(text).color(fg).strong().size(12.5))
+            .fill(fill)
+            .stroke(stroke)
+            .corner_radius(CornerRadius::same(8))
+            .min_size(Vec2::new(0.0, 31.0)),
+    )
+    .on_hover_cursor(egui::CursorIcon::PointingHand)
+    .clicked()
 }
 
 pub fn primary_button(ui: &mut egui::Ui, text: &str, color: Color32, enabled: bool) -> bool {

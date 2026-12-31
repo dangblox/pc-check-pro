@@ -33,6 +33,7 @@ use windows::Win32::Storage::FileSystem::{GetFileAttributesW, FILE_ATTRIBUTE_HID
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
 };
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows::Win32::System::Threading::{
@@ -324,6 +325,88 @@ pub fn query_process_basics(pid: u32) -> (Option<String>, f64, u64, String) {
     }
 }
 
+/// Reads the full command line of any running process directly from the Windows kernel via
+/// `NtQueryInformationProcess(ProcessCommandLineInformation = 60)` using ONLY `PROCESS_QUERY_LIMITED_INFORMATION`
+/// (ZERO `ReadProcessMemory` / ZERO `PROCESS_VM_READ` / ZERO AV false positives!).
+pub fn query_process_command_line(pid: u32) -> String {
+    if pid <= 4 {
+        return String::new();
+    }
+    const PROCESS_COMMAND_LINE_INFORMATION: u32 = 60;
+    const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC0000004u32 as i32;
+    const STATUS_BUFFER_TOO_SMALL: i32 = 0xC0000023u32 as i32;
+
+    #[repr(C)]
+    struct UnicodeString {
+        length: u16,
+        maximum_length: u16,
+        buffer: *const u16,
+    }
+
+    type NtQueryInfoProcFn = unsafe extern "system" fn(
+        handle: HANDLE,
+        info_class: u32,
+        info: *mut std::ffi::c_void,
+        info_len: u32,
+        ret_len: *mut u32,
+    ) -> i32;
+
+    static NT_QIP: OnceLock<Option<NtQueryInfoProcFn>> = OnceLock::new();
+    let Some(nt_qip) = *NT_QIP.get_or_init(|| unsafe {
+        let dll = to_wide_null("ntdll.dll");
+        let hmod = GetModuleHandleW(PCWSTR(dll.as_ptr())).ok()?;
+        let p = GetProcAddress(hmod, windows::core::PCSTR(b"NtQueryInformationProcess\0".as_ptr()))?;
+        Some(std::mem::transmute(p))
+    }) else {
+        return String::new();
+    };
+
+    unsafe {
+        let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return String::new();
+        };
+        let mut buf = vec![0u8; 2048];
+        let mut ret_len = 0u32;
+        let mut status = nt_qip(
+            h,
+            PROCESS_COMMAND_LINE_INFORMATION,
+            buf.as_mut_ptr() as *mut std::ffi::c_void,
+            buf.len() as u32,
+            &mut ret_len,
+        );
+        if (status == STATUS_INFO_LENGTH_MISMATCH || status == STATUS_BUFFER_TOO_SMALL)
+            && ret_len > 0
+            && ret_len <= 65536
+        {
+            buf.resize(ret_len as usize + 16, 0);
+            status = nt_qip(
+                h,
+                PROCESS_COMMAND_LINE_INFORMATION,
+                buf.as_mut_ptr() as *mut std::ffi::c_void,
+                buf.len() as u32,
+                &mut ret_len,
+            );
+        }
+        let _ = CloseHandle(h);
+        if status != 0 || buf.len() < std::mem::size_of::<UnicodeString>() {
+            return String::new();
+        }
+        let us = &*(buf.as_ptr() as *const UnicodeString);
+        if us.buffer.is_null() || us.length == 0 {
+            return String::new();
+        }
+        let buf_start = buf.as_ptr() as usize;
+        let buf_end = buf_start + buf.len();
+        let ptr_addr = us.buffer as usize;
+        let byte_len = us.length as usize;
+        if ptr_addr < buf_start || ptr_addr + byte_len > buf_end {
+            return String::new();
+        }
+        let wslice = std::slice::from_raw_parts(us.buffer, (byte_len / 2).min(2048));
+        String::from_utf16_lossy(wslice).trim().to_string()
+    }
+}
+
 pub fn filetime_to_unix_and_str(ft: FILETIME) -> (u64, String) {
     let ticks = ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64);
     const EPOCH_DIFF_100NS: u64 = 116_444_736_000_000_000;
@@ -575,12 +658,14 @@ fn verify_signature_raw(path: &str) -> SignatureStatus {
 
         match status as u32 {
             0 => SignatureStatus::SignedValid,
-            // TRUST_E_NOSIGNATURE (0x800B0100)
-            0x800B0100 => SignatureStatus::Unsigned,
-            // TRUST_E_SUBJECT_FORM_UNKNOWN / PROVIDER_UNKNOWN
-            0x800B0003 | 0x800B0001 => SignatureStatus::Unsigned,
-            // Explicit tampering / bad digest / untrusted root / expired / revoked
-            0x80096010 | 0x800B0109 | 0x800B010A | 0x800B010C | 0x800B0111 => {
+            // TRUST_E_NOSIGNATURE (0x800B0100) / SUBJECT_FORM_UNKNOWN / PROVIDER_UNKNOWN
+            0x800B0100 | 0x800B0003 | 0x800B0001 => SignatureStatus::Unsigned,
+            // Expired / untrusted self-signed root / offline intermediate chain miss (common on
+            // indie tools like EVKey/UniKey or offline PCs — NOT proof of file tampering!)
+            0x800B0101 | 0x800B0109 | 0x800B010A => SignatureStatus::Unsigned,
+            // Actual cryptographic tampering (BAD_DIGEST / TRUST_E_BAD_DIGEST),
+            // revoked leaked cert (CERT_E_REVOKED), or explicit Microsoft distrust!
+            0x80096010 | 0x80096004 | 0x800B010C | 0x800B0111 => {
                 SignatureStatus::InvalidSignature
             }
             _ => SignatureStatus::Unsigned,
@@ -867,5 +952,34 @@ pub fn force_bring_top(hwnd_val: usize) {
                 SET_WINDOW_POS_FLAGS(SWP_NOMOVE.0 | SWP_NOSIZE.0 | SWP_NOZORDER.0),
             );
         }
+    }
+}
+
+/// Prevents accidentally launching two PC Check Pro instances at once (which would scan & flag the sibling copy).
+/// Brings the existing PC Check Pro window to the front and returns `None` if already running.
+pub fn acquire_single_instance_guard() -> Option<usize> {
+    use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+    use windows::Win32::System::Threading::CreateMutexW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        FindWindowW, SetForegroundWindow, ShowWindow, SW_RESTORE,
+    };
+
+    unsafe {
+        let name = to_wide_null("Local\\PC_Check_Pro_SingleInstance_Guard");
+        let Ok(h) = CreateMutexW(None, false, PCWSTR(name.as_ptr())) else {
+            return Some(0);
+        };
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            let _ = CloseHandle(h);
+            let title = to_wide_null("PC Check Pro v2.6 — Tournament Edition");
+            if let Ok(hwnd) = FindWindowW(PCWSTR::null(), PCWSTR(title.as_ptr())) {
+                if !hwnd.0.is_null() {
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                    let _ = SetForegroundWindow(hwnd);
+                }
+            }
+            return None;
+        }
+        Some(h.0 as usize)
     }
 }

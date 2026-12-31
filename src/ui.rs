@@ -1,15 +1,17 @@
 use crate::anticheat_guard::AntiCheatGuardHandle;
 use crate::config;
 use crate::deep_scanner;
+use crate::kernel_hw_audit;
 use crate::macro_detector::{self, MacroMonitorHandle};
 use crate::models::{
     AntiCheatSnapshot, AppConfig, DeepScanResult, MacroMonitorSnapshot, MemoryScanResult,
-    ModuleInfo, MouseAuditReport, ProcessInfo, RiskTier, ScanSnapshot, Severity, SignatureStatus,
-    WebhookHealthState, WindowInfo,
+    ModuleInfo, MouseAuditReport, ProcessInfo, RiskTier, RobloxGuardSnapshot, ScanSnapshot,
+    Severity, SignatureStatus, WebhookHealthState,
 };
 use crate::mouse_monitor;
 use crate::pe_analyzer;
 use crate::pe_assets::{self, ExtractedAssets, ExtractedImage};
+use crate::roblox_guard::{self, RobloxGuardHandle};
 use crate::scanner;
 use crate::ui_widgets::{
     self as w, ACCENT_BLUE, BG_CANVAS, BG_CARD, BG_CARD_ALT, BG_SIDEBAR, BORDER_SUBTLE,
@@ -33,12 +35,13 @@ use std::time::Duration;
 enum NavPage {
     Home,
     Apps,
-    IconsAndLogos,
-    MouseAndMacro,
-    Windows,
-    DeepSystem,
-    AntiCheat,
     Webhook,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AppsSubTab {
+    ProcessList,
+    IconGrid,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,75 +84,6 @@ struct ZoomAsset {
     light_bg: bool,
 }
 
-#[derive(Default)]
-struct MouseTestPadState {
-    click_times: Vec<std::time::Instant>,
-    total_clicks: usize,
-    peak_cps: f64,
-    last_stddev_ms: Option<f64>,
-    hold_start_pos: Option<egui::Pos2>,
-    hold_downward_px: f32,
-    hold_horiz_px: f32,
-    recoil_pull_detected: bool,
-    macro_cadence_detected: bool,
-}
-
-impl MouseTestPadState {
-    fn reset(&mut self) {
-        *self = Self::default();
-    }
-
-    fn record_click(&mut self) {
-        let now = std::time::Instant::now();
-        self.click_times.push(now);
-        self.total_clicks += 1;
-        if self.click_times.len() > 64 {
-            self.click_times.remove(0);
-        }
-        // Current 1-second rolling CPS
-        let recent_1s = self
-            .click_times
-            .iter()
-            .filter(|t| now.duration_since(**t).as_secs_f64() <= 1.0)
-            .count() as f64;
-        if recent_1s > self.peak_cps {
-            self.peak_cps = recent_1s;
-        }
-        // Compute click interval StdDev over last 10 clicks (macro clicks have near-zero variance!)
-        if self.click_times.len() >= 8 {
-            let tail = &self.click_times[self.click_times.len().saturating_sub(14)..];
-            let mut intervals_ms = Vec::new();
-            for pair in tail.windows(2) {
-                let dt = pair[1].duration_since(pair[0]).as_secs_f64() * 1000.0;
-                if dt < 600.0 {
-                    intervals_ms.push(dt);
-                }
-            }
-            if intervals_ms.len() >= 6 {
-                let mean = intervals_ms.iter().sum::<f64>() / intervals_ms.len() as f64;
-                let var = intervals_ms
-                    .iter()
-                    .map(|x| (x - mean).powi(2))
-                    .sum::<f64>()
-                    / intervals_ms.len() as f64;
-                let sd = var.sqrt();
-                self.last_stddev_ms = Some(sd);
-                if (sd < 4.5 && mean < 180.0) || self.peak_cps >= 17.0 {
-                    self.macro_cadence_detected = true;
-                }
-            }
-        }
-    }
-
-    fn current_cps(&self) -> f64 {
-        let now = std::time::Instant::now();
-        self.click_times
-            .iter()
-            .filter(|t| now.duration_since(**t).as_secs_f64() <= 1.0)
-            .count() as f64
-    }
-}
-
 pub struct PcCheckApp {
     config: AppConfig,
     webhook: WebhookController,
@@ -164,20 +98,23 @@ pub struct PcCheckApp {
     mouse_report: MouseAuditReport,
     macro_monitor: MacroMonitorHandle,
     macro_snapshot: MacroMonitorSnapshot,
+    roblox_guard: RobloxGuardHandle,
+    roblox_guard_snap: RobloxGuardSnapshot,
     ac_guard: AntiCheatGuardHandle,
     ac_snapshot: AntiCheatSnapshot,
+    confirm_uefi_reboot: bool,
+    last_session_hb_sent: std::time::Instant,
     last_mouse_alert_sig: String,
-    mouse_test: MouseTestPadState,
     is_deep_scanning: bool,
     pending_sigs_count: usize,
 
     page: NavPage,
+    apps_subtab: AppsSubTab,
     app_filter: AppFilter,
     asset_filter: AssetFilter,
     search_query: String,
     asset_search: String,
     hide_windows_system: bool,
-    hide_ime_windows: bool,
 
     selected_pid: Option<u32>,
     inspected_modules: HashMap<u32, Result<Vec<ModuleInfo>, String>>,
@@ -199,6 +136,9 @@ pub struct PcCheckApp {
 
     webhook_url_mask: bool,
     webhook_dirty: bool,
+    tournament_unlocked: bool,
+    awaiting_webhook_verify: bool,
+    setup_error: String,
     toast_msg: String,
 }
 
@@ -211,6 +151,10 @@ impl PcCheckApp {
         let cfg = config::load_config();
         let webhook = WebhookController::spawn(cfg.clone());
         let macro_monitor = MacroMonitorHandle::start();
+        macro_monitor.set_ui_repaint_ctx(cc.egui_ctx.clone());
+        let roblox_guard = RobloxGuardHandle::start();
+        roblox_guard.set_ui_repaint_ctx(cc.egui_ctx.clone());
+        let roblox_guard_snap = roblox_guard.snapshot();
         let ac_guard = AntiCheatGuardHandle::start();
         let ac_snapshot = ac_guard.get_snapshot();
         let (ac_pulse_tick, ac_pulse_start) = ac_guard.clone_monitor_pulse();
@@ -248,6 +192,18 @@ impl PcCheckApp {
                 .expect("Failed to spawn live monitor");
         }
 
+        let initial_page = std::env::args()
+            .skip_while(|a| a != "--page")
+            .nth(1)
+            .map(|p| match p.as_str() {
+                "apps" => NavPage::Apps,
+                "webhook" => NavPage::Webhook,
+                _ => NavPage::Home,
+            })
+            .unwrap_or(NavPage::Home);
+
+        let demo_unlock = std::env::args().any(|a| a == "--demo-unlock");
+
         Self {
             config: cfg,
             webhook,
@@ -261,19 +217,22 @@ impl PcCheckApp {
             mouse_report: MouseAuditReport::default(),
             macro_monitor,
             macro_snapshot: MacroMonitorSnapshot::default(),
+            roblox_guard,
+            roblox_guard_snap,
             ac_guard,
             ac_snapshot,
+            confirm_uefi_reboot: false,
+            last_session_hb_sent: std::time::Instant::now(),
             last_mouse_alert_sig: String::new(),
-            mouse_test: MouseTestPadState::default(),
             is_deep_scanning: false,
             pending_sigs_count: 0,
-            page: NavPage::Home,
+            page: initial_page,
+            apps_subtab: AppsSubTab::ProcessList,
             app_filter: AppFilter::Attention,
             asset_filter: AssetFilter::AllRunning,
             search_query: String::new(),
             asset_search: String::new(),
             hide_windows_system: true,
-            hide_ime_windows: true,
             selected_pid: None,
             inspected_modules: HashMap::new(),
             inspected_memory: HashMap::new(),
@@ -290,8 +249,67 @@ impl PcCheckApp {
             session_start_sent: false,
             webhook_url_mask: true,
             webhook_dirty: false,
-            toast_msg: "Sẵn sàng giám sát ứng dụng đang chạy — Chế độ Chơi Game đang BẬT.".to_string(),
+            tournament_unlocked: demo_unlock,
+            awaiting_webhook_verify: false,
+            setup_error: String::new(),
+            toast_msg: "Đang giám sát giải đấu — Chế độ Chơi Game BẬT.".to_string(),
         }
+    }
+
+    fn try_submit_setup_gate(&mut self, wh_status: &crate::models::WebhookStatus) {
+        let name_ok = self.config.player_tag.trim().chars().count() >= 2;
+        if !name_ok {
+            self.setup_error = "Vui lòng nhập Tên người chơi (tối thiểu 2 ký tự).".to_string();
+            return;
+        }
+        if !crate::webhook::is_valid_webhook_format(&self.config.webhook_url) {
+            self.setup_error =
+                "Link Webhook không hợp lệ! Hãy dán link dạng https://discord.com/api/webhooks/..."
+                    .to_string();
+            return;
+        }
+        self.setup_error.clear();
+        self.config.player_tag = self.config.player_tag.trim().to_string();
+        self.config.webhook_url = self.config.webhook_url.trim().to_string();
+        self.config.match_code = self.config.match_code.trim().to_string();
+        let _ = config::save_config(&self.config);
+        self.webhook
+            .send(WebhookCommand::UpdateConfig(self.config.clone()));
+
+        if wh_status.state == WebhookHealthState::Online {
+            self.complete_tournament_unlock();
+        } else {
+            self.awaiting_webhook_verify = true;
+            self.webhook.send(WebhookCommand::CheckNow);
+        }
+    }
+
+    fn complete_tournament_unlock(&mut self) {
+        self.tournament_unlocked = true;
+        self.awaiting_webhook_verify = false;
+        self.setup_error.clear();
+        self.save_and_apply_config();
+        if !self.session_start_sent {
+            self.session_start_sent = true;
+            self.webhook.send(WebhookCommand::NotifySession {
+                started: true,
+                is_admin: self.snapshot.is_admin,
+                game: self.snapshot.game_detected.clone(),
+                build_sha: self.ac_snapshot.integrity.exe_sha256_short.clone(),
+            });
+            self.ac_guard.mark_session_heartbeat_sent();
+            self.last_session_hb_sent = std::time::Instant::now();
+            self.webhook.send(WebhookCommand::SendSessionProof {
+                anticheat: self.ac_snapshot.clone(),
+                deep: self.deep_result.clone(),
+                game: self.snapshot.game_detected.clone(),
+                is_periodic: false,
+            });
+        }
+        self.toast_msg = format!(
+            "Đã xác thực '{}' — Đang giám sát giải đấu.",
+            self.config.player_tag
+        );
     }
 
     fn sync_monitor_ctrl(&self) {
@@ -467,20 +485,23 @@ impl PcCheckApp {
                             .connected_mice
                             .iter()
                             .any(|m| m.is_hardware_spoof_risk);
-                    if has_serious_mouse && mouse_sig != self.last_mouse_alert_sig {
+                    if self.tournament_unlocked && has_serious_mouse && mouse_sig != self.last_mouse_alert_sig {
                         self.last_mouse_alert_sig = mouse_sig;
                         self.webhook
                             .send(WebhookCommand::NotifyMouseAlert(self.mouse_report.clone()));
                     }
 
-                    if is_first && !self.session_start_sent {
-                        self.session_start_sent = true;
-                        self.webhook.send(WebhookCommand::NotifySession {
-                            started: true,
-                            is_admin: self.snapshot.is_admin,
-                            game: self.snapshot.game_detected.clone(),
-                        });
+                    if is_first {
                         self.trigger_deep_scan(ctx);
+                        if self.tournament_unlocked && !self.session_start_sent {
+                            self.session_start_sent = true;
+                            self.webhook.send(WebhookCommand::NotifySession {
+                                started: true,
+                                is_admin: self.snapshot.is_admin,
+                                game: self.snapshot.game_detected.clone(),
+                                build_sha: self.ac_snapshot.integrity.exe_sha256_short.clone(),
+                            });
+                        }
                     }
 
                     if is_first && self.config.auto_unhide && !self.auto_unhide_done {
@@ -493,7 +514,12 @@ impl PcCheckApp {
                     }
 
                     if let Some(d) = diff {
-                        if self.config.webhook_enabled && !self.config.webhook_url.is_empty() {
+                        self.ac_guard
+                            .record_process_activity(d.opened.len(), d.closed.len());
+                        if self.tournament_unlocked
+                            && self.config.webhook_enabled
+                            && !self.config.webhook_url.is_empty()
+                        {
                             if !d.opened.is_empty() {
                                 let to_notify: Vec<ProcessInfo> = if self.config.notify_all_new_apps
                                     && !self.config.notify_suspicious_new_apps_only
@@ -556,9 +582,10 @@ impl PcCheckApp {
                     } else {
                         format!("Quét sâu phát hiện {} bất thường (Handle / Driver / PE)!", n)
                     };
-                    if n > 0
-                        || res.system_integrity.test_signing_enabled
-                        || res.system_integrity.debug_mode_enabled
+                    if self.tournament_unlocked
+                        && (n > 0
+                            || res.system_integrity.test_signing_enabled
+                            || res.system_integrity.debug_mode_enabled)
                     {
                         self.webhook.send(WebhookCommand::NotifyDeepScan(res.clone()));
                     }
@@ -636,8 +663,15 @@ impl PcCheckApp {
                 d.handle_threats.len()
                     + d.suspicious_drivers.len()
                     + d.process_findings.len()
+                    + d.hardware_report.findings.len()
+                    + d.recent_driver_installs.iter().filter(|x| x.suspicious).count()
+                    + d.recent_closed_apps
+                        .iter()
+                        .filter(|x| x.severity >= Severity::High)
+                        .count()
                     + usize::from(d.system_integrity.test_signing_enabled)
                     + usize::from(d.system_integrity.debug_mode_enabled)
+                    + usize::from(d.system_integrity.vulnerable_driver_blocklist == Some(false))
             })
             .unwrap_or(0)
     }
@@ -686,13 +720,23 @@ impl PcCheckApp {
 
         let mut txt = String::new();
         txt.push_str("====================================================================\n");
-        txt.push_str("       PC CHECK PRO v2.4 - BÁO CÁO GIÁM SÁT ANTI-CHEAT\n");
+        txt.push_str("       PC CHECK PRO v2.6 - BÁO CÁO GIÁM SÁT GIẢI ĐẤU\n");
         txt.push_str("====================================================================\n");
+        txt.push_str(&format!("Người chơi      : {}\n", if self.config.player_tag.is_empty() { "-" } else { &self.config.player_tag }));
+        txt.push_str(&format!("Build SHA-256   : {}\n", self.ac_snapshot.integrity.exe_sha256_short));
         txt.push_str(&format!("Thời gian quét  : {}\n", self.snapshot.scanned_at));
+        txt.push_str(&format!(
+            "Phiên thi đấu   : {} | Mã trận: {} | Uptime: {} | Proof: {}\n",
+            self.ac_snapshot.session.session_id,
+            if self.ac_snapshot.session.match_code.is_empty() { "-" } else { &self.ac_snapshot.session.match_code },
+            self.ac_snapshot.session.uptime_formatted,
+            self.ac_snapshot.session.proof_code
+        ));
         txt.push_str(&format!("HWID Fingerprint: {}\n", self.ac_snapshot.hwid.composite_hwid));
         txt.push_str(&format!(
-            "Risk Score      : {}/100 ({})\n",
+            "Risk Score      : {}/100 (Đỉnh phiên: {}/100 — {})\n",
             self.ac_snapshot.risk_score,
+            self.ac_snapshot.session.peak_risk_score,
             self.ac_snapshot.risk_tier.label_vi()
         ));
         txt.push_str(&format!(
@@ -740,9 +784,27 @@ impl PcCheckApp {
         }
 
         if let Some(ref deep) = self.deep_result {
-            txt.push_str("\n--- [2] HANDLE RAM, DRIVER & TOÀN VẸN WINDOWS ---\n");
+            txt.push_str("\n--- [2] LÁ CHẮN KERNEL, PHẦN CỨNG DMA/COM, HANDLE RAM & DRIVER ---\n");
+            txt.push_str(&format!(
+                "  [KERNEL] UEFI={} | SecureBoot={:?} | HVCI={} | VBS={} | DMAProt={} | DriverBlocklist={:?}\n",
+                deep.system_integrity.is_uefi,
+                deep.system_integrity.secure_boot_enabled,
+                deep.system_integrity.hvci_enabled,
+                deep.system_integrity.vbs_enabled,
+                deep.system_integrity.kernel_dma_protection,
+                deep.system_integrity.vulnerable_driver_blocklist
+            ));
             for n in &deep.system_integrity.notes {
                 txt.push_str(&format!("  [HỆ THỐNG] {}\n", n));
+            }
+            for hw in &deep.hardware_report.findings {
+                txt.push_str(&format!("  [PHẦN CỨNG] {} ({}) -> {}\n", hw.kind, hw.device_name, hw.detail));
+            }
+            for r7045 in deep.recent_driver_installs.iter().filter(|x| x.suspicious) {
+                txt.push_str(&format!("  [EVENT 7045] {} ({}) -> {}\n", r7045.service_name, r7045.time_created, r7045.reason));
+            }
+            for b in deep.recent_closed_apps.iter().filter(|x| x.suspicious) {
+                txt.push_str(&format!("  [BAM VỪA ĐÓNG] {} ({} phút trước) -> {}\n", b.exe_name, b.minutes_ago, b.reason));
             }
             for h in &deep.handle_threats {
                 txt.push_str(&format!("  [HANDLE] {}\n", h.detail));
@@ -800,12 +862,15 @@ impl eframe::App for PcCheckApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.shutdown_flag.store(true, Ordering::Relaxed);
         self.macro_monitor.shutdown();
+        self.roblox_guard.shutdown();
         self.ac_guard.shutdown();
         self.webhook.send(WebhookCommand::Shutdown {
-            send_close_notice: true,
+            send_close_notice: self.tournament_unlocked,
             is_admin: self.snapshot.is_admin,
+            build_sha: self.ac_snapshot.integrity.exe_sha256_short.clone(),
         });
-        if self.config.webhook_enabled
+        if self.tournament_unlocked
+            && self.config.webhook_enabled
             && self.config.notify_session_events
             && !self.config.webhook_url.is_empty()
         {
@@ -828,22 +893,56 @@ impl eframe::App for PcCheckApp {
                 );
             }
         }
+        let prev_rblx_ev = self.roblox_guard_snap.events.len();
+        self.roblox_guard_snap = self.roblox_guard.snapshot();
+        if self.roblox_guard_snap.events.len() > prev_rblx_ev {
+            if let Some(ev) = self.roblox_guard_snap.events.first() {
+                self.toast_msg = format!("ROBLOX GUARD: {} — {}!", ev.kind, ev.attacker_name);
+            }
+        }
         self.ac_snapshot = self.ac_guard.sync_live_telemetry(
             &self.snapshot,
             self.deep_result.as_ref(),
             &self.mouse_report,
             &self.macro_snapshot,
+            &self.roblox_guard_snap,
+            &self.config.match_code,
         );
+
+        // Mandatory Pre-Match Gate: Player MUST enter Name + verified live Discord Webhook before entering dashboard
+        if !self.tournament_unlocked {
+            ctx.request_repaint_after(Duration::from_millis(250));
+            self.render_mandatory_setup_gate(ctx);
+            return;
+        }
+
+        // Periodic Tournament Session Proof Heartbeat to Discord (every 3 mins by default, locked ON!)
+        if self.config.webhook_enabled
+            && !self.config.webhook_url.trim().is_empty()
+            && self.last_session_hb_sent.elapsed()
+                >= Duration::from_secs(self.config.session_heartbeat_mins.max(1) * 60)
+        {
+            self.last_session_hb_sent = std::time::Instant::now();
+            self.ac_guard.mark_session_heartbeat_sent();
+            self.webhook.send(WebhookCommand::SendSessionProof {
+                anticheat: self.ac_snapshot.clone(),
+                deep: self.deep_result.clone(),
+                game: self.snapshot.game_detected.clone(),
+                is_periodic: true,
+            });
+        }
 
         let is_minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
         let is_focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
         if !is_minimized {
-            let poll_ms = if is_focused && self.page == NavPage::MouseAndMacro {
-                180
+            let live_input_active =
+                self.macro_snapshot.live_key.is_some() || self.macro_snapshot.live_combo.is_some();
+            let poll_ms = if is_focused && self.page == NavPage::Home && live_input_active {
+                220
             } else if self.is_deep_scanning || self.loading_assets_path.is_some() {
                 350
             } else if is_focused {
-                1000
+                900
             } else if self.config.game_mode {
                 3500
             } else {
@@ -901,8 +1000,11 @@ impl eframe::App for PcCheckApp {
                 });
             });
 
-        // Right Detail Drawer on Apps page
-        if self.page == NavPage::Apps && self.selected_pid.is_some() {
+        // Right Detail Drawer on Apps -> ProcessList sub-tab
+        if self.page == NavPage::Apps
+            && self.apps_subtab == AppsSubTab::ProcessList
+            && self.selected_pid.is_some()
+        {
             egui::SidePanel::right("app_detail_drawer")
                 .resizable(true)
                 .default_width(440.0)
@@ -923,12 +1025,7 @@ impl eframe::App for PcCheckApp {
             .frame(egui::Frame::default().fill(BG_CANVAS).inner_margin(Margin::same(18)))
             .show(ctx, |ui| match self.page {
                 NavPage::Home => self.render_home_page(ui, ctx),
-                NavPage::Apps => self.render_apps_page(ui, ctx),
-                NavPage::IconsAndLogos => self.render_icons_and_logos_page(ui, ctx),
-                NavPage::MouseAndMacro => self.render_mouse_and_macro_page(ui, ctx),
-                NavPage::Windows => self.render_windows_page(ui),
-                NavPage::DeepSystem => self.render_deep_system_page(ui, ctx),
-                NavPage::AntiCheat => self.render_anticheat_page(ui),
+                NavPage::Apps => self.render_apps_hub_page(ui, ctx),
                 NavPage::Webhook => self.render_webhook_page(ui),
             });
 
@@ -938,13 +1035,243 @@ impl eframe::App for PcCheckApp {
 }
 
 impl PcCheckApp {
+    fn render_mandatory_setup_gate(&mut self, ctx: &egui::Context) {
+        let wh_status = self.webhook.get_status();
+
+        if self.awaiting_webhook_verify {
+            match wh_status.state {
+                WebhookHealthState::Online => {
+                    if self.config.player_tag.trim().chars().count() >= 2 {
+                        self.complete_tournament_unlock();
+                        return;
+                    }
+                }
+                WebhookHealthState::Error | WebhookHealthState::InvalidUrl => {
+                    self.awaiting_webhook_verify = false;
+                    self.setup_error = wh_status.message.clone();
+                }
+                _ => {}
+            }
+        }
+
+        egui::CentralPanel::default()
+            .frame(egui::Frame::default().fill(BG_CANVAS).inner_margin(Margin::same(24)))
+            .show(ctx, |_ui| {});
+
+        let screen_w = ctx.screen_rect().width();
+        let card_w = 540.0_f32.min((screen_w - 48.0).max(360.0));
+        let inner_w = (card_w - 52.0).max(300.0);
+
+        egui::Area::new(egui::Id::new("tournament_setup_gate_card"))
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                egui::Frame::default()
+                    .fill(BG_CARD)
+                    .stroke(Stroke::new(1.5_f32, BORDER_SUBTLE))
+                    .corner_radius(CornerRadius::same(14))
+                    .inner_margin(Margin::same(26))
+                    .show(ui, |ui| {
+                        ui.set_width(inner_w);
+                        ui.vertical(|ui| {
+
+                            ui.horizontal(|ui| {
+                                egui::Frame::default()
+                                    .fill(ACCENT_BLUE)
+                                    .corner_radius(CornerRadius::same(9))
+                                    .inner_margin(Margin::symmetric(10, 7))
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            RichText::new("PC")
+                                                .strong()
+                                                .size(16.0)
+                                                .color(Color32::WHITE),
+                                        );
+                                    });
+                                ui.add_space(4.0);
+                                ui.vertical(|ui| {
+                                    ui.label(
+                                        RichText::new("PC CHECK PRO v2.6 — XÁC THỰC GIẢI ĐẤU")
+                                            .strong()
+                                            .size(16.0)
+                                            .color(TEXT_PRIMARY),
+                                    );
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "Build: {}  •  {}",
+                                            self.ac_snapshot.integrity.exe_sha256_short,
+                                            if self.snapshot.is_admin { "Admin" } else { "User" }
+                                        ))
+                                        .monospace()
+                                        .size(11.5)
+                                        .color(TEXT_MUTED),
+                                    );
+                                });
+                            });
+
+                            ui.add_space(16.0);
+                            ui.separator();
+                            ui.add_space(14.0);
+
+                            ui.label(
+                                RichText::new("Tên người chơi / In-game (Bắt buộc)")
+                                    .strong()
+                                    .size(13.0)
+                                    .color(TEXT_PRIMARY),
+                            );
+                            ui.add_space(4.0);
+                            let name_resp = ui.add(
+                                egui::TextEdit::singleline(&mut self.config.player_tag)
+                                    .hint_text("VD: DangBlox / NguyenVanA")
+                                    .desired_width(inner_w),
+                            );
+                            if name_resp.changed() {
+                                self.setup_error.clear();
+                            }
+
+                            ui.add_space(12.0);
+
+                            ui.label(
+                                RichText::new("Link Discord Webhook giải đấu (Bắt buộc)")
+                                    .strong()
+                                    .size(13.0)
+                                    .color(TEXT_PRIMARY),
+                            );
+                            ui.add_space(4.0);
+                            let mut wh_enter = false;
+                            ui.horizontal(|ui| {
+                                let url_w = (inner_w - 118.0).max(160.0);
+                                let resp = ui.add(
+                                    egui::TextEdit::singleline(&mut self.config.webhook_url)
+                                        .password(self.webhook_url_mask)
+                                        .hint_text("https://discord.com/api/webhooks/...")
+                                        .desired_width(url_w),
+                                );
+                                if resp.changed() {
+                                    self.setup_error.clear();
+                                    self.awaiting_webhook_verify = false;
+                                    self.webhook
+                                        .send(WebhookCommand::UpdateConfig(self.config.clone()));
+                                }
+                                if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                                    wh_enter = true;
+                                }
+                                if ui
+                                    .button(if self.webhook_url_mask { "Hiện" } else { "Ẩn" })
+                                    .clicked()
+                                {
+                                    self.webhook_url_mask = !self.webhook_url_mask;
+                                }
+                                if ui.button("Dán").clicked() {
+                                    if let Some(txt) = win_api::clipboard_get_text() {
+                                        self.config.webhook_url = txt.trim().to_string();
+                                        self.setup_error.clear();
+                                        self.awaiting_webhook_verify = false;
+                                        self.webhook
+                                            .send(WebhookCommand::UpdateConfig(self.config.clone()));
+                                        self.webhook.send(WebhookCommand::CheckNow);
+                                    }
+                                }
+                            });
+
+                            ui.add_space(12.0);
+
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("Mã trận đấu (tùy chọn):")
+                                        .size(12.5)
+                                        .color(TEXT_SECONDARY),
+                                );
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.config.match_code)
+                                        .hint_text("VD: BAN-KET-1")
+                                        .desired_width(160.0),
+                                );
+                            });
+
+                            ui.add_space(14.0);
+
+                            let (st_bg, st_fg, st_txt) = if !self.setup_error.is_empty() {
+                                (DANGER_BG, DANGER_FG, self.setup_error.clone())
+                            } else if self.awaiting_webhook_verify
+                                || wh_status.state == WebhookHealthState::Checking
+                            {
+                                (
+                                    WARN_BG,
+                                    WARN_FG,
+                                    "Đang xác thực kết nối Discord Webhook...".to_string(),
+                                )
+                            } else if wh_status.state == WebhookHealthState::Online {
+                                (
+                                    SAFE_BG,
+                                    SAFE_FG,
+                                    format!(
+                                        "● Webhook hợp lệ ({} ms) — Sẵn sàng vào giải",
+                                        wh_status.latency_ms
+                                    ),
+                                )
+                            } else if matches!(
+                                wh_status.state,
+                                WebhookHealthState::Error | WebhookHealthState::InvalidUrl
+                            ) && !self.config.webhook_url.trim().is_empty()
+                            {
+                                (DANGER_BG, DANGER_FG, wh_status.message.clone())
+                            } else {
+                                (
+                                    Color32::from_rgb(18, 25, 39),
+                                    TEXT_MUTED,
+                                    "Nhập tên người chơi và dán link Discord Webhook để bắt đầu."
+                                        .to_string(),
+                                )
+                            };
+
+                            egui::Frame::default()
+                                .fill(st_bg)
+                                .corner_radius(CornerRadius::same(8))
+                                .inner_margin(Margin::symmetric(12, 9))
+                                .show(ui, |ui| {
+                                    ui.set_width((inner_w - 24.0).max(160.0));
+                                    ui.label(RichText::new(st_txt).size(12.0).color(st_fg));
+                                });
+
+                            ui.add_space(16.0);
+
+                            let submit_label = if self.awaiting_webhook_verify {
+                                "Đang xác thực Webhook..."
+                            } else {
+                                "Xác nhận & Bắt đầu giám sát →"
+                            };
+                            let submit_btn = egui::Button::new(
+                                RichText::new(submit_label)
+                                    .strong()
+                                    .size(14.0)
+                                    .color(Color32::WHITE),
+                            )
+                            .fill(if self.awaiting_webhook_verify {
+                                Color32::from_rgb(51, 65, 85)
+                            } else {
+                                ACCENT_BLUE
+                            })
+                            .corner_radius(CornerRadius::same(8))
+                            .min_size(Vec2::new(inner_w, 40.0));
+
+                            let clicked =
+                                ui.add_enabled(!self.awaiting_webhook_verify, submit_btn).clicked();
+                            let enter_pressed = (name_resp.lost_focus()
+                                && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+                                || wh_enter;
+
+                            if clicked || enter_pressed {
+                                self.try_submit_setup_gate(&wh_status);
+                            }
+                        });
+                    });
+            });
+    }
+
     fn render_sidebar(&mut self, ui: &mut egui::Ui) {
         let high_apps = self.snapshot.high_risk_count;
         let renamed_n = self.snapshot.renamed_app_count;
-        let mouse_n = self.total_mouse_alerts();
-        let mouse_crit = self.has_critical_mouse_alert();
-        let hidden_wins = self.snapshot.hidden_user_windows;
-        let deep_n = self.total_deep_alerts();
+        let apps_alert_n = high_apps + renamed_n;
         let wh_status = self.webhook.get_status();
 
         // Bottom Dock FIRST using TopBottomPanel::bottom inside SidePanel
@@ -1075,7 +1402,7 @@ impl PcCheckApp {
                                         .color(TEXT_PRIMARY),
                                 );
                                 ui.label(
-                                    RichText::new("Anti-Cheat & Macro v2.4")
+                                    RichText::new("Tournament v2.6")
                                         .size(11.0)
                                         .color(TEXT_MUTED),
                                 );
@@ -1142,98 +1469,54 @@ impl PcCheckApp {
                                 });
                         }
 
-                        ui.add_space(8.0);
+                        ui.add_space(10.0);
                         ui.label(RichText::new("DANH MỤC").size(10.5).strong().color(TEXT_MUTED));
-                        ui.add_space(2.0);
-                        ui.spacing_mut().item_spacing.y = 4.0;
+                        ui.add_space(4.0);
+                        ui.spacing_mut().item_spacing.y = 6.0;
 
-                        if w::sidebar_nav_item(ui, self.page == NavPage::Home, None, "Tổng Quan", None) {
+                        let overview_alerts = self.total_mouse_alerts()
+                            + self.total_deep_alerts()
+                            + self.snapshot.stream_proof_count
+                            + self.snapshot.overlay_count;
+                        let overview_dot = if self.ac_snapshot.risk_score >= 61
+                            || self.has_critical_mouse_alert()
+                            || self.total_deep_alerts() > 0
+                        {
+                            Some(DANGER_RED)
+                        } else if self.ac_snapshot.risk_score >= 30 || overview_alerts > 0 {
+                            Some(WARN_AMBER)
+                        } else {
+                            None
+                        };
+                        if w::sidebar_nav_item(
+                            ui,
+                            self.page == NavPage::Home,
+                            overview_dot,
+                            "Tổng Quan",
+                            None,
+                        ) {
                             self.page = NavPage::Home;
                         }
                         if w::sidebar_nav_item(
                             ui,
                             self.page == NavPage::Apps,
-                            if high_apps > 0 { Some(DANGER_RED) } else { None },
-                            "Ứng Dụng Đang Chạy",
-                            Some((
-                                if high_apps > 0 {
-                                    high_apps
-                                } else {
-                                    self.snapshot.hidden_background_apps
-                                },
-                                high_apps > 0,
-                            )),
-                        ) {
-                            self.page = NavPage::Apps;
-                        }
-                        if w::sidebar_nav_item(
-                            ui,
-                            self.page == NavPage::IconsAndLogos,
-                            if renamed_n > 0 { Some(WARN_AMBER) } else { None },
-                            "Soi Icon & Logo",
-                            if renamed_n > 0 { Some((renamed_n, true)) } else { None },
-                        ) {
-                            self.page = NavPage::IconsAndLogos;
-                        }
-                        if w::sidebar_nav_item(
-                            ui,
-                            self.page == NavPage::MouseAndMacro,
-                            if mouse_crit {
+                            if high_apps > 0 {
                                 Some(DANGER_RED)
-                            } else if mouse_n > 0 {
+                            } else if renamed_n > 0 {
                                 Some(WARN_AMBER)
                             } else {
                                 None
                             },
-                            "Macro Phím & Chuột",
-                            if mouse_n > 0 { Some((mouse_n, mouse_crit)) } else { None },
-                        ) {
-                            self.page = NavPage::MouseAndMacro;
-                        }
-                        if w::sidebar_nav_item(
-                            ui,
-                            self.page == NavPage::Windows,
-                            if self.snapshot.stream_proof_count > 0 || self.snapshot.overlay_count > 0 {
-                                Some(DANGER_RED)
-                            } else {
-                                None
-                            },
-                            "Cửa Sổ Ẩn & Overlay",
-                            Some((
-                                hidden_wins,
-                                self.snapshot.stream_proof_count > 0 || self.snapshot.overlay_count > 0,
-                            )),
-                        ) {
-                            self.page = NavPage::Windows;
-                        }
-                        if w::sidebar_nav_item(
-                            ui,
-                            self.page == NavPage::DeepSystem,
-                            if deep_n > 0 { Some(DANGER_RED) } else { None },
-                            "Soi Sâu RAM & Driver",
-                            Some((deep_n, deep_n > 0)),
-                        ) {
-                            self.page = NavPage::DeepSystem;
-                        }
-                        let ac_score = self.ac_snapshot.risk_score;
-                        let ac_dot = match self.ac_snapshot.risk_tier {
-                            RiskTier::Disconnect => Some(DANGER_RED),
-                            RiskTier::Challenge => Some(Color32::from_rgb(249, 115, 22)),
-                            RiskTier::SilentLog => Some(WARN_AMBER),
-                            RiskTier::Clean => None,
-                        };
-                        if w::sidebar_nav_item(
-                            ui,
-                            self.page == NavPage::AntiCheat,
-                            ac_dot,
-                            "Anti-Cheat & HWID",
-                            if ac_score >= 30 {
-                                Some((ac_score as usize, ac_score >= 61))
+                            "Ứng Dụng & Icon",
+                            if apps_alert_n > 0 {
+                                Some((apps_alert_n, true))
+                            } else if self.snapshot.hidden_background_apps > 0 {
+                                Some((self.snapshot.hidden_background_apps, false))
                             } else {
                                 None
                             },
                         ) {
-                            self.page = NavPage::AntiCheat;
+                            self.page = NavPage::Apps;
                         }
                         let wh_dot = match wh_status.state {
                             WebhookHealthState::Online => Some(SAFE_GREEN),
@@ -1269,19 +1552,22 @@ impl PcCheckApp {
                     + self.snapshot.renamed_app_count;
                 let deep_alerts = self.total_deep_alerts();
                 let macro_spam_alerts = self.macro_snapshot.alerts.len();
+                let rblx_guard_alerts = self.roblox_guard_snap.events.len();
 
-                let (v_bg, v_border, v_title, v_desc, v_color) = if critical_running > 0 || deep_alerts > 0 || macro_spam_alerts > 0 {
+                let (v_bg, v_border, v_title, v_desc, v_color) = if rblx_guard_alerts > 0 || critical_running > 0 || deep_alerts > 0 || macro_spam_alerts > 0 {
                     (
                         DANGER_BG,
                         DANGER_RED,
-                        if macro_spam_alerts > 0 && critical_running == 0 && deep_alerts == 0 {
+                        if rblx_guard_alerts > 0 {
+                            "ROBLOX GUARD: ĐÃ CHẶN TẤN CÔNG TIÊM MÃ / DLL VÀO ROBLOX!"
+                        } else if macro_spam_alerts > 0 && critical_running == 0 && deep_alerts == 0 {
                             "PHÁT HIỆN MACRO SPAM PHÍM / CHUỘT BẤT THƯỜNG!"
                         } else {
                             "PHÁT HIỆN ỨNG DỤNG NGHI VẤN HACK / MACRO / SỬA RAM!"
                         },
                         format!(
-                            "Có {} ứng dụng rủi ro cao, {} app nghi đổi tên, {} cảnh báo Macro spam phím/chuột và {} bất thường RAM/Driver.",
-                            self.snapshot.high_risk_count, self.snapshot.renamed_app_count, macro_spam_alerts, deep_alerts
+                            "Roblox Guard: {} • Rủi ro cao: {} • Đổi tên: {} • Macro: {} • RAM/Driver: {}",
+                            rblx_guard_alerts, self.snapshot.high_risk_count, self.snapshot.renamed_app_count, macro_spam_alerts, deep_alerts
                         ),
                         DANGER_FG,
                     )
@@ -1289,9 +1575,8 @@ impl PcCheckApp {
                     (
                         INFO_BG,
                         ACCENT_BLUE,
-                        "ĐANG KIỂM TRA SÂU CÁC ỨNG DỤNG ĐANG CHẠY...",
-                        "Đang đối chiếu tên gốc trong PE, trích xuất Icon/Logo, kiểm tra sửa RAM, Handle vào Game và Driver."
-                            .to_string(),
+                        "ĐANG KIỂM TRA HỆ THỐNG...",
+                        "Đang quét ứng dụng đang chạy, Handle RAM, Driver & DMA.".to_string(),
                         INFO_FG,
                     )
                 } else if self.snapshot.overlay_count > 0 {
@@ -1299,23 +1584,40 @@ impl PcCheckApp {
                         WARN_BG,
                         WARN_AMBER,
                         "CẦN XEM LẠI CỬA SỔ ĐÈ MÀN HÌNH",
-                        format!(
-                            "Phát hiện {} cửa sổ lớp phủ Overlay đang chạy — hãy kiểm tra ở mục Cửa Sổ Ẩn.",
-                            self.snapshot.overlay_count
-                        ),
+                        format!("Phát hiện {} cửa sổ Overlay đang mở.", self.snapshot.overlay_count),
                         WARN_FG,
                     )
                 } else {
                     (
                         SAFE_BG,
                         SAFE_GREEN,
-                        "MÁY SẠCH — AN TOÀN CHƠI GAME",
-                        "Toàn bộ ứng dụng đang hoạt động đều sạch: không có app bị đổi tên giả dạng, không sửa RAM, không chống quay màn hình.".to_string(),
+                        "MÁY SẠCH — AN TOÀN THI ĐẤU",
+                        format!(
+                            "Người chơi: {} • Đang giám sát ngầm toàn hệ thống.",
+                            if self.config.player_tag.is_empty() { "-" } else { &self.config.player_tag }
+                        ),
                         SAFE_FG,
                     )
                 };
 
                 let hero_inner_w = (ui.available_width() - 38.0).max(200.0);
+                let eff_risk = self.ac_snapshot.risk_score;
+                let self_ok = self.ac_snapshot.integrity.text_intact
+                    && self.ac_snapshot.integrity.loader_apis_clean
+                    && self.ac_snapshot.integrity.watchdog_healthy
+                    && !self.ac_snapshot.integrity.debugger_detected
+                    && !self.ac_snapshot.integrity.hw_breakpoint_detected
+                    && !self.ac_snapshot.integrity.clock_tamper_detected;
+                let (r_bg, r_fg, r_bar) = match self.ac_snapshot.risk_tier {
+                    RiskTier::Clean => (SAFE_BG, SAFE_FG, SAFE_GREEN),
+                    RiskTier::SilentLog => (WARN_BG, WARN_FG, WARN_AMBER),
+                    RiskTier::Challenge => (
+                        Color32::from_rgb(154, 52, 18),
+                        Color32::from_rgb(255, 237, 213),
+                        Color32::from_rgb(249, 115, 22),
+                    ),
+                    RiskTier::Disconnect => (Color32::from_rgb(153, 27, 27), Color32::WHITE, DANGER_RED),
+                };
                 egui::Frame::default()
                     .fill(v_bg)
                     .stroke(Stroke::new(1.5_f32, v_border))
@@ -1324,57 +1626,47 @@ impl PcCheckApp {
                     .show(ui, |ui| {
                         ui.set_width(hero_inner_w);
                         ui.horizontal_wrapped(|ui| {
-                            ui.label(RichText::new(v_title).strong().size(19.0).color(v_color));
+                            ui.label(RichText::new(v_title).strong().size(18.5).color(v_color));
+                            ui.add_space(6.0);
+                            w::pill_badge(
+                                ui,
+                                &format!("RISK {}/100 • {}", eff_risk, self.ac_snapshot.risk_tier.label_vi()),
+                                r_bg,
+                                r_fg,
+                            );
                         });
                         ui.add_space(4.0);
                         ui.label(RichText::new(v_desc).size(13.0).color(TEXT_PRIMARY));
                         ui.add_space(8.0);
 
-                        // Integrated Anti-Cheat Risk Score Gauge (0-100) + Self-Integrity & HWID strip
-                        let eff_risk = self.ac_snapshot.risk_score;
-                        let (r_bg, r_fg, r_bar) = match self.ac_snapshot.risk_tier {
-                            RiskTier::Clean => (SAFE_BG, SAFE_FG, SAFE_GREEN),
-                            RiskTier::SilentLog => (WARN_BG, WARN_FG, WARN_AMBER),
-                            RiskTier::Challenge => (
-                                Color32::from_rgb(74, 33, 12),
-                                Color32::from_rgb(253, 186, 116),
-                                Color32::from_rgb(249, 115, 22),
+                        draw_risk_gauge_bar(ui, eff_risk, r_bar, hero_inner_w.min(520.0), 6.0);
+                        ui.add_space(6.0);
+
+                        // Single calm metadata strip
+                        let shield_txt = match &self.deep_result {
+                            Some(d) => format!(
+                                "Secure Boot: {} • HVCI: {}",
+                                if d.system_integrity.secure_boot_enabled == Some(true) { "BẬT" } else { "TẮT" },
+                                if d.system_integrity.hvci_enabled { "BẬT" } else { "TẮT" }
                             ),
-                            RiskTier::Disconnect => (DANGER_BG, DANGER_FG, DANGER_RED),
+                            None => "Đang kiểm tra Kernel...".to_string(),
                         };
                         ui.horizontal_wrapped(|ui| {
-                            w::pill_badge(
-                                ui,
-                                &format!("RISK SCORE: {}/100 • {}", eff_risk, self.ac_snapshot.risk_tier.label_vi()),
-                                r_bg,
-                                r_fg,
-                            );
-                            let self_ok = self.ac_snapshot.integrity.text_intact
-                                && self.ac_snapshot.integrity.loader_apis_clean
-                                && self.ac_snapshot.integrity.watchdog_healthy
-                                && !self.ac_snapshot.integrity.debugger_detected
-                                && !self.ac_snapshot.integrity.hw_breakpoint_detected;
-                            if self_ok {
-                                w::pill_badge(ui, "● Tự bảo vệ & Watchdog OK", SAFE_BG, SAFE_FG);
-                            } else {
-                                w::pill_badge(ui, "⚠ PHÁT HIỆN CAN THIỆP ANTI-CHEAT!", DANGER_RED, Color32::WHITE);
-                            }
-                            let hwid_s = &self.ac_snapshot.hwid.composite_hwid;
-                            let hwid_short = &hwid_s[..hwid_s.len().min(14)];
                             ui.label(
                                 RichText::new(format!(
-                                    "HWID: {}...  •  CPU {:.1}%  •  RAM {:.1} MB",
-                                    hwid_short, self.ac_snapshot.cpu_percent, self.ac_snapshot.ram_mb
+                                    "Phiên {} • Uptime {} • Build {} • {} • Tự bảo vệ: {}",
+                                    self.ac_snapshot.session.session_id,
+                                    self.ac_snapshot.session.uptime_formatted,
+                                    self.ac_snapshot.integrity.exe_sha256_short,
+                                    shield_txt,
+                                    if self_ok { "OK" } else { "BỊ CAN THIỆP!" }
                                 ))
                                 .size(11.5)
-                                .color(TEXT_SECONDARY),
+                                .color(if self_ok { TEXT_SECONDARY } else { DANGER_FG }),
                             );
-                            if ui.small_button("Chi tiết Anti-Cheat →").clicked() {
-                                self.page = NavPage::AntiCheat;
-                            }
                         });
-                        draw_risk_gauge_bar(ui, eff_risk, r_bar, hero_inner_w.min(540.0), 7.0);
-                        ui.add_space(10.0);
+
+                        ui.add_space(12.0);
                         ui.horizontal_wrapped(|ui| {
                             let scan_txt = if self.is_deep_scanning {
                                 "Đang quét..."
@@ -1383,15 +1675,6 @@ impl PcCheckApp {
                             };
                             if w::primary_button(ui, scan_txt, ACCENT_BLUE, !self.is_deep_scanning) {
                                 self.trigger_full_live_scan(ctx);
-                            }
-
-                            if w::primary_button(
-                                ui,
-                                "Soi Lưới Icon & Logo App",
-                                Color32::from_rgb(14, 116, 144),
-                                true,
-                            ) {
-                                self.page = NavPage::IconsAndLogos;
                             }
 
                             if w::primary_button(
@@ -1434,46 +1717,67 @@ impl PcCheckApp {
                                     "Không có cửa sổ ẩn nào cần kéo ra.".to_string()
                                 };
                             }
+
+                            if !self.unhidden_windows.is_empty()
+                                && ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new(format!(
+                                                "Thu gọn ({})",
+                                                self.unhidden_windows.len()
+                                            ))
+                                            .size(13.0),
+                                        )
+                                        .min_size(Vec2::new(0.0, 34.0)),
+                                    )
+                                    .clicked()
+                            {
+                                let n = self.restore_unhidden_windows();
+                                self.toast_msg = format!("Đã thu gọn lại {} cửa sổ.", n);
+                            }
                         });
                     });
 
                 ui.add_space(14.0);
 
-                // 4 Live KPI Summary Tiles
-                let mut jump_page: Option<NavPage> = None;
+                // 4 Clean KPI Tiles summarizing all security pillars right on Overview
+                let app_issues = self.snapshot.high_risk_count + self.snapshot.renamed_app_count;
+                let sys_issues = deep_alerts + self.snapshot.stream_proof_count + self.snapshot.overlay_count;
+                let mut jump_apps: Option<AppsSubTab> = None;
+
                 ui.columns(4, |cols| {
                     if summary_tile(
                         &mut cols[0],
-                        "App rủi ro / Sửa RAM",
-                        &self.snapshot.high_risk_count.to_string(),
-                        if self.snapshot.high_risk_count > 0 { "Có app cảnh báo cao" } else { "Đang chạy ổn định" },
-                        if self.snapshot.high_risk_count > 0 { DANGER_RED } else { SAFE_GREEN },
+                        "Ứng Dụng & Icon",
+                        &app_issues.to_string(),
+                        if self.snapshot.renamed_app_count > 0 {
+                            "Có app nghi bị đổi tên!"
+                        } else if self.snapshot.high_risk_count > 0 {
+                            "Có app cảnh báo cao"
+                        } else {
+                            "App & Icon khớp gốc"
+                        },
+                        if app_issues > 0 { DANGER_RED } else { SAFE_GREEN },
                     ) {
-                        jump_page = Some(NavPage::Apps);
+                        jump_apps = Some(if self.snapshot.renamed_app_count > 0 {
+                            AppsSubTab::IconGrid
+                        } else {
+                            AppsSubTab::ProcessList
+                        });
                     }
 
-                    if summary_tile(
+                    summary_tile(
                         &mut cols[1],
-                        "App nghi bị Đổi Tên",
-                        &self.snapshot.renamed_app_count.to_string(),
-                        if self.snapshot.renamed_app_count > 0 { "Tên gốc PE không khớp!" } else { "Khớp danh tính gốc" },
-                        if self.snapshot.renamed_app_count > 0 { DANGER_RED } else { SAFE_GREEN },
-                    ) {
-                        jump_page = Some(NavPage::IconsAndLogos);
-                    }
-
-                    if summary_tile(
-                        &mut cols[2],
-                        "Macro Phím & Chuột",
+                        "Macro & Combo",
                         &self.total_mouse_alerts().to_string(),
                         if !self.macro_snapshot.alerts.is_empty() {
-                            "Bắt được Macro spam phím!"
+                            "Bắt nhịp Macro / Combo!"
                         } else if self.has_critical_mouse_alert() {
                             "Có app/driver Macro!"
                         } else if self.total_mouse_alerts() > 0 {
-                            "Có phần mềm hãng chuột"
+                            "Có app hãng chuột"
                         } else {
-                            "Nhịp bấm & chuột sạch"
+                            "Nhịp phím & chuột sạch"
                         },
                         if self.has_critical_mouse_alert() {
                             DANGER_RED
@@ -1482,89 +1786,320 @@ impl PcCheckApp {
                         } else {
                             SAFE_GREEN
                         },
-                    ) {
-                        jump_page = Some(NavPage::MouseAndMacro);
-                    }
+                    );
 
-                    if summary_tile(
-                        &mut cols[3],
-                        "Handle RAM & Driver",
-                        &deep_alerts.to_string(),
+                    summary_tile(
+                        &mut cols[2],
+                        "Hệ Thống & DMA",
+                        &sys_issues.to_string(),
                         if self.is_deep_scanning {
-                            "Đang kiểm tra..."
-                        } else if deep_alerts > 0 {
-                            "Có kết nối/Driver lạ!"
+                            "Đang kiểm tra sâu..."
+                        } else if sys_issues > 0 {
+                            "Có cảnh báo Hệ thống!"
                         } else {
-                            "Hệ thống sạch"
+                            "Kernel, DMA & RAM sạch"
                         },
-                        if deep_alerts > 0 { DANGER_RED } else { SAFE_GREEN },
-                    ) {
-                        jump_page = Some(NavPage::DeepSystem);
-                    }
+                        if sys_issues > 0 { DANGER_RED } else { SAFE_GREEN },
+                    );
+
+                    summary_tile(
+                        &mut cols[3],
+                        "Điểm Rủi Ro (Risk)",
+                        &format!("{}/100", eff_risk),
+                        self.ac_snapshot.risk_tier.label_vi(),
+                        r_bar,
+                    );
                 });
 
-                if let Some(p) = jump_page {
-                    self.page = p;
+                if let Some(sub) = jump_apps {
+                    self.page = NavPage::Apps;
+                    self.apps_subtab = sub;
                 }
 
                 ui.add_space(14.0);
 
-                // Live Priority Findings Feed
+                // UNIFIED REPORT CARD 1: ALL ACTIVE FINDINGS (Macro/Combo + Mouse + Apps + DMA + RAM + Drivers + Overlay + 7045/BAM + Anti-Bypass)
+                let macro_snap = self.macro_snapshot.clone();
+                let mouse_rep = self.mouse_report.clone();
+                let deep_opt = self.deep_result.clone();
+                let ac_snap = self.ac_snapshot.clone();
+                let rblx_snap = self.roblox_guard_snap.clone();
+
                 w::titled_card(
                     ui,
-                    "Cảnh báo trực tiếp từ ứng dụng đang chạy",
-                    Some("Tự động cập nhật khi có app mở mới, đổi tên giả dạng, sửa RAM, tiêm DLL hay mở Handle vào game."),
+                    "Báo Cáo Phát Hiện & Cảnh Báo",
+                    None,
                     |ui| {
                         let mut shown = 0usize;
 
-                        for ma in self.macro_snapshot.alerts.iter().take(4) {
+                        // 0. ROBLOX ACTIVE GUARD BLOCKS & INJECTED DLL ALERTS
+                        for ev in rblx_snap.events.iter().take(6) {
                             shown += 1;
                             ui.horizontal_wrapped(|ui| {
-                                let (bg, fg) = w::severity_badge_colors(ma.severity);
+                                w::pill_badge(ui, &ev.kind, DANGER_RED, Color32::WHITE);
+                                ui.label(RichText::new(&ev.attacker_name).strong().color(TEXT_PRIMARY));
+                                ui.label(
+                                    RichText::new(format!("(PID {} • lúc {})", ev.attacker_pid, ev.timestamp))
+                                        .size(11.5)
+                                        .color(TEXT_MUTED),
+                                );
+                            });
+                            ui.label(RichText::new(&ev.detail).size(12.0).color(DANGER_FG));
+                            ui.separator();
+                        }
+
+                        // A. Anti-Cheat Self-Protection & Clock-Tampering alerts
+                        if !ac_snap.integrity.text_intact
+                            || !ac_snap.integrity.loader_apis_clean
+                            || ac_snap.integrity.debugger_detected
+                            || ac_snap.integrity.hw_breakpoint_detected
+                            || !ac_snap.integrity.watchdog_healthy
+                            || ac_snap.integrity.clock_tamper_detected
+                            || !ac_snap.integrity.unsigned_injected_dlls.is_empty()
+                        {
+                            shown += 1;
+                            ui.horizontal_wrapped(|ui| {
+                                w::pill_badge(ui, "CAN THIỆP ANTI-CHEAT", DANGER_RED, Color32::WHITE);
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Text OK:{} • Loader OK:{} • Debug:{} • Watchdog OK:{} • Clock OK:{} • DLL lạ: {}",
+                                        ac_snap.integrity.text_intact,
+                                        ac_snap.integrity.loader_apis_clean,
+                                        ac_snap.integrity.debugger_detected || ac_snap.integrity.hw_breakpoint_detected,
+                                        ac_snap.integrity.watchdog_healthy,
+                                        !ac_snap.integrity.clock_tamper_detected,
+                                        ac_snap.integrity.unsigned_injected_dlls.len()
+                                    ))
+                                    .color(DANGER_FG)
+                                    .strong()
+                                    .size(12.0),
+                                );
+                            });
+                            ui.separator();
+                        }
+
+                        // B. Macro & Key-Combo Rhythm alerts
+                        for ma in macro_snap.alerts.iter().take(6) {
+                            shown += 1;
+                            let (bg, fg) = w::severity_badge_colors(ma.severity);
+                            ui.horizontal_wrapped(|ui| {
                                 w::pill_badge(ui, ma.trigger_kind.label_vi(), bg, fg);
                                 ui.label(RichText::new(&ma.key_name).strong().color(TEXT_PRIMARY));
                                 ui.label(
                                     RichText::new(format!(
-                                        "— {:.1}/s • TB {:.1}ms (±{:.1}ms) • lúc {}",
-                                        ma.peak_rate_per_sec, ma.avg_interval_ms, ma.stddev_ms, ma.detected_at
+                                        "{:.1}/s • TB {:.1}ms (±{:.2}ms) • x{} • {}",
+                                        ma.peak_rate_per_sec,
+                                        ma.avg_interval_ms,
+                                        ma.stddev_ms,
+                                        ma.repeat_hits,
+                                        ma.detected_at
                                     ))
-                                    .color(DANGER_FG)
-                                    .size(12.5),
+                                    .size(11.5)
+                                    .color(TEXT_MUTED),
                                 );
-                                if ui.small_button("Xem biểu đồ nhịp").clicked() {
-                                    self.page = NavPage::MouseAndMacro;
+                                if !self.config.webhook_url.is_empty() && ui.small_button("Gửi Discord").clicked() {
+                                    self.webhook.send(WebhookCommand::NotifyMacroSpam(ma.clone()));
+                                    self.toast_msg = format!("Đã gửi cảnh báo {} về Discord!", ma.key_name);
                                 }
                             });
+                            ui.label(RichText::new(&ma.detail).size(12.0).color(DANGER_FG));
+                            if !ma.recent_intervals_ms.is_empty() {
+                                let spark_w = (ui.available_width() - 10.0).clamp(180.0, 420.0);
+                                draw_interval_bars(
+                                    ui,
+                                    &ma.recent_intervals_ms,
+                                    if ma.severity == Severity::Critical { DANGER_RED } else { WARN_AMBER },
+                                    spark_w,
+                                    28.0,
+                                );
+                            }
+                            ui.separator();
                         }
 
-                        if let Some(ref deep) = self.deep_result {
-                            for h in deep.handle_threats.iter().take(4) {
+                        // C. Mouse / Macro Apps, Virtual Drivers & Spoof Mice
+                        for app in mouse_rep.running_mouse_apps.iter().take(5) {
+                            shown += 1;
+                            let (bg, fg) = w::severity_badge_colors(app.severity);
+                            ui.horizontal_wrapped(|ui| {
+                                if let Some(tex) = self.ensure_main_icon_texture(ctx, &app.path) {
+                                    ui.image((tex.id(), Vec2::splat(18.0)));
+                                }
+                                w::pill_badge(ui, &app.category, bg, fg);
+                                ui.label(RichText::new(&app.brand_or_tool).strong().color(TEXT_PRIMARY));
+                                ui.label(
+                                    RichText::new(format!("({} • PID {}) — {}", app.process_name, app.pid, app.risk_note))
+                                        .size(12.0)
+                                        .color(if app.severity >= Severity::High { DANGER_FG } else { WARN_FG }),
+                                );
+                                if !app.path.is_empty() && ui.small_button("Mở thư mục").clicked() {
+                                    win_api::open_folder_and_select(&app.path);
+                                }
+                                if ui.small_button("Đóng app").clicked() {
+                                    match win_api::terminate_process_by_pid(app.pid) {
+                                        Ok(()) => {
+                                            self.toast_msg = format!("Đã đóng {}.", app.process_name);
+                                            self.manual_scan_trigger.store(true, Ordering::Relaxed);
+                                        }
+                                        Err(e) => self.toast_msg = e,
+                                    }
+                                }
+                            });
+                            ui.separator();
+                        }
+                        for d in &mouse_rep.virtual_input_drivers {
+                            shown += 1;
+                            let (bg, fg) = w::severity_badge_colors(d.severity);
+                            ui.horizontal_wrapped(|ui| {
+                                w::pill_badge(ui, "DRIVER CHUỘT ẢO", bg, fg);
+                                ui.label(RichText::new(format!("{} ({}) — {}", d.label, d.name, d.detail)).size(12.0).color(DANGER_FG));
+                            });
+                            ui.separator();
+                        }
+                        for m in mouse_rep.connected_mice.iter().filter(|m| m.is_hardware_spoof_risk || m.is_virtual) {
+                            shown += 1;
+                            let (bg, fg) = w::severity_badge_colors(m.severity);
+                            ui.horizontal_wrapped(|ui| {
+                                w::pill_badge(ui, if m.is_hardware_spoof_risk { "PHẦN CỨNG SPOOF" } else { "CHUỘT ẢO" }, bg, fg);
+                                ui.label(RichText::new(format!("{} — {}", m.vendor_name, m.note)).size(12.0).color(DANGER_FG));
+                            });
+                            ui.separator();
+                        }
+
+                        // D. Deep System Findings: DMA/KMBox Hardware, Handle RAM, Suspicious Drivers, Colorbot, 7045, BAM
+                        if let Some(ref deep) = deep_opt {
+                            for hw in &deep.hardware_report.findings {
+                                shown += 1;
+                                let (bg, fg) = w::severity_badge_colors(hw.severity);
+                                ui.horizontal_wrapped(|ui| {
+                                    w::pill_badge(ui, &hw.kind, bg, fg);
+                                    ui.label(RichText::new(&hw.device_name).strong().color(TEXT_PRIMARY));
+                                    if !hw.port_name.is_empty() {
+                                        w::pill_badge(ui, &hw.port_name, INFO_BG, INFO_FG);
+                                    }
+                                    ui.label(RichText::new(format!("— {}", hw.detail)).size(12.0).color(DANGER_FG));
+                                });
+                                ui.separator();
+                            }
+                            for h in deep.handle_threats.iter().take(5) {
                                 shown += 1;
                                 ui.horizontal_wrapped(|ui| {
                                     w::pill_badge(ui, "ĐỌC/GHI RAM", Color32::from_rgb(153, 27, 27), Color32::WHITE);
-                                    ui.label(RichText::new(&h.detail).color(TEXT_PRIMARY).size(12.5));
-                                    if ui.small_button("Xem").clicked() {
-                                        self.page = NavPage::DeepSystem;
+                                    ui.label(RichText::new(&h.detail).color(TEXT_PRIMARY).size(12.0));
+                                    if !h.source_path.is_empty() && ui.small_button("Mở thư mục").clicked() {
+                                        win_api::open_folder_and_select(&h.source_path);
+                                    }
+                                    if ui.small_button("Đóng app").clicked() {
+                                        match win_api::terminate_process_by_pid(h.source_pid) {
+                                            Ok(()) => {
+                                                self.toast_msg = format!("Đã đóng {}.", h.source_name);
+                                                self.manual_scan_trigger.store(true, Ordering::Relaxed);
+                                            }
+                                            Err(e) => self.toast_msg = e,
+                                        }
                                     }
                                 });
+                                ui.separator();
                             }
-                            for d in deep.suspicious_drivers.iter().take(3) {
+                            for d in deep.suspicious_drivers.iter().take(4) {
                                 shown += 1;
                                 ui.horizontal_wrapped(|ui| {
-                                    w::pill_badge(ui, "DRIVER LẠ", Color32::from_rgb(153, 27, 27), Color32::WHITE);
+                                    w::pill_badge(ui, "DRIVER LẠ / BYOVD", Color32::from_rgb(153, 27, 27), Color32::WHITE);
                                     ui.label(
                                         RichText::new(format!(
                                             "{} — {}",
                                             d.name,
                                             d.suspicious_reasons.first().map(|s| s.as_str()).unwrap_or("")
                                         ))
-                                        .color(TEXT_PRIMARY)
-                                        .size(12.5),
+                                        .color(DANGER_FG)
+                                        .size(12.0),
                                     );
                                 });
+                                ui.separator();
+                            }
+                            for pf in deep.process_findings.iter().take(4) {
+                                shown += 1;
+                                let (bg, fg) = w::severity_badge_colors(pf.severity);
+                                ui.horizontal_wrapped(|ui| {
+                                    w::pill_badge(ui, &pf.category, bg, fg);
+                                    ui.label(RichText::new(&pf.name).strong().color(TEXT_PRIMARY));
+                                    ui.label(RichText::new(format!("— {}", pf.detail)).size(12.0).color(TEXT_SECONDARY));
+                                    if !pf.path.is_empty() && ui.small_button("Mở thư mục").clicked() {
+                                        win_api::open_folder_and_select(&pf.path);
+                                    }
+                                });
+                                ui.separator();
+                            }
+                            for r in deep.recent_driver_installs.iter().filter(|x| x.suspicious).take(3) {
+                                shown += 1;
+                                ui.horizontal_wrapped(|ui| {
+                                    w::pill_badge(ui, "EVENT 7045 (24H)", WARN_BG, WARN_FG);
+                                    ui.label(RichText::new(&r.service_name).strong().color(TEXT_PRIMARY));
+                                    ui.label(RichText::new(format!("({}) — {}", r.time_created, r.reason)).size(12.0).color(DANGER_FG));
+                                });
+                                ui.separator();
+                            }
+                            for b in deep.recent_closed_apps.iter().filter(|x| x.suspicious).take(4) {
+                                shown += 1;
+                                let is_pca = b.executed_at == "PCA Registry";
+                                ui.horizontal_wrapped(|ui| {
+                                    w::pill_badge(
+                                        ui,
+                                        if is_pca {
+                                            "PCA REGISTRY"
+                                        } else if !b.exists_on_disk {
+                                            "BAM • ĐÃ XÓA FILE!"
+                                        } else {
+                                            "BAM (VỪA ĐÓNG)"
+                                        },
+                                        if is_pca || !b.exists_on_disk { DANGER_RED } else { WARN_BG },
+                                        if is_pca || !b.exists_on_disk { Color32::WHITE } else { WARN_FG },
+                                    );
+                                    ui.label(RichText::new(&b.exe_name).strong().color(TEXT_PRIMARY));
+                                    let age_label = if is_pca {
+                                        "(PCA Trace)".to_string()
+                                    } else {
+                                        format!("({} phút trước)", b.minutes_ago)
+                                    };
+                                    ui.label(
+                                        RichText::new(format!("{} — {}", age_label, b.reason))
+                                            .size(12.0)
+                                            .color(DANGER_FG),
+                                    );
+                                });
+                                ui.separator();
                             }
                         }
 
+                        // E. Stream-Proof / Suspicious ESP Overlay Windows
+                        for win in self
+                            .snapshot
+                            .windows
+                            .iter()
+                            .filter(|w| w.is_stream_proof || w.is_suspicious_overlay)
+                            .take(4)
+                        {
+                            shown += 1;
+                            ui.horizontal_wrapped(|ui| {
+                                w::pill_badge(
+                                    ui,
+                                    if win.is_stream_proof { "CHỐNG QUAY MÀN HÌNH" } else { "LỚP PHỦ ESP" },
+                                    DANGER_RED,
+                                    Color32::WHITE,
+                                );
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{} ({})",
+                                        if win.title.is_empty() { "Cửa sổ không tên" } else { &win.title },
+                                        win.process_name
+                                    ))
+                                    .strong()
+                                    .color(TEXT_PRIMARY),
+                                );
+                            });
+                            ui.separator();
+                        }
+
+                        // F. Risky / Renamed Running Processes
                         let risky_procs: Vec<ProcessInfo> = self
                             .snapshot
                             .processes
@@ -1587,22 +2122,24 @@ impl PcCheckApp {
                                 let (bg, fg) = w::severity_badge_colors(p.max_severity);
                                 w::pill_badge(ui, w::severity_friendly_vi(p.max_severity), bg, fg);
                                 ui.label(RichText::new(&p.name).strong().color(TEXT_PRIMARY));
-                                ui.label(RichText::new(format!("— {}", first_reason)).color(TEXT_SECONDARY).size(12.5));
-                                if ui.small_button("Soi chi tiết").clicked() {
+                                ui.label(RichText::new(format!("— {}", first_reason)).color(TEXT_SECONDARY).size(12.0));
+                                if ui.small_button("Chi tiết").clicked() {
                                     self.selected_pid = Some(p.pid);
                                     self.page = NavPage::Apps;
+                                    self.apps_subtab = AppsSubTab::ProcessList;
                                 }
-                                if !p.path.is_empty() && ui.small_button("Soi Icon/Logo").clicked() {
+                                if !p.path.is_empty() && ui.small_button("Icon/Logo").clicked() {
                                     self.selected_asset_path = Some(p.path.clone());
                                     self.load_full_assets_async(&p.path, ctx);
-                                    self.page = NavPage::IconsAndLogos;
+                                    self.page = NavPage::Apps;
+                                    self.apps_subtab = AppsSubTab::IconGrid;
                                 }
                             });
                         }
 
                         if shown == 0 {
                             ui.label(
-                                RichText::new("✓ Tuyệt vời! Không phát hiện ứng dụng hack, app bị đổi tên hay sửa RAM nào đang hoạt động.")
+                                RichText::new("✓ Máy sạch — Không phát hiện gian lận, Macro hay phần mềm lạ.")
                                     .color(SAFE_FG)
                                     .size(13.0),
                             );
@@ -1612,37 +2149,366 @@ impl PcCheckApp {
 
                 ui.add_space(12.0);
 
-                if self.config.webhook_url.trim().is_empty() {
-                    let callout_w = (ui.available_width() - 26.0).max(200.0);
-                    egui::Frame::default()
-                        .fill(INFO_BG)
-                        .stroke(Stroke::new(1.0_f32, ACCENT_BLUE))
-                        .corner_radius(CornerRadius::same(10))
-                        .inner_margin(Margin::same(12))
-                        .show(ui, |ui| {
-                            ui.set_width(callout_w);
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(
-                                    RichText::new("Mẹo: Dán link Discord Webhook để tự động báo về phòng chat mỗi khi máy mở thêm app mới hoặc phát hiện hack!")
-                                        .color(INFO_FG)
-                                        .size(12.5),
+                // UNIFIED CARD 2: COMPACT LIVE KEY & COMBO RHYTHM MONITOR RIGHT ON TỔNG QUAN
+                w::titled_card(
+                    ui,
+                    "Theo Dõi Nhịp Phím & Tổ Hợp (Combo) Trực Tiếp",
+                    None,
+                    |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            if macro_snap.active && macro_snap.hook_ready {
+                                w::pill_badge(ui, "● ĐANG GIÁM SÁT", SAFE_BG, SAFE_FG);
+                            } else {
+                                w::pill_badge(ui, "ĐANG KHỞI TẠO...", WARN_BG, WARN_FG);
+                            }
+                            ui.label(
+                                RichText::new(format!(
+                                    "Cảnh báo: {} • SendInput: {}",
+                                    macro_snap.alerts.len(),
+                                    macro_snap.total_injected_events
+                                ))
+                                .size(11.5)
+                                .color(TEXT_MUTED),
+                            );
+                        });
+
+                        ui.add_space(8.0);
+
+                        ui.columns(2, |cols| {
+                            let col_w = (cols[0].available_width() - 22.0).max(180.0);
+                            egui::Frame::default()
+                                .fill(Color32::from_rgb(13, 19, 31))
+                                .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                                .corner_radius(CornerRadius::same(8))
+                                .inner_margin(Margin::same(10))
+                                .show(&mut cols[0], |ui| {
+                                    ui.set_width(col_w);
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(RichText::new("Phím Đơn / Chuột").strong().size(12.5).color(TEXT_PRIMARY));
+                                        if let Some(ref lk) = macro_snap.live_key {
+                                            let (bg, fg) = w::severity_badge_colors(lk.severity);
+                                            w::pill_badge(ui, &lk.key_name, bg, fg);
+                                        }
+                                    });
+                                    if let Some(ref lk) = macro_snap.live_key {
+                                        let sd_str = lk.stddev_ms.map(|v| format!("±{:.2}ms", v)).unwrap_or_else(|| "-".to_string());
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{:.1}/s (Đỉnh {:.1}/s) • TB {:.1}ms • SD {}",
+                                                lk.current_rate_per_sec, lk.peak_rate_per_sec, lk.avg_interval_ms, sd_str
+                                            ))
+                                            .size(11.5)
+                                            .color(TEXT_SECONDARY),
+                                        );
+                                        ui.add_space(4.0);
+                                        draw_interval_bars(
+                                            ui,
+                                            &lk.recent_intervals_ms,
+                                            if lk.severity >= Severity::High { DANGER_RED } else { SAFE_GREEN },
+                                            col_w.max(160.0),
+                                            42.0,
+                                        );
+                                    } else {
+                                        ui.label(
+                                            RichText::new("Chờ thao tác phím / chuột...")
+                                                .size(11.5)
+                                                .color(TEXT_MUTED),
+                                        );
+                                    }
+                                });
+
+                            let col2_w = (cols[1].available_width() - 22.0).max(180.0);
+                            egui::Frame::default()
+                                .fill(Color32::from_rgb(13, 19, 31))
+                                .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                                .corner_radius(CornerRadius::same(8))
+                                .inner_margin(Margin::same(10))
+                                .show(&mut cols[1], |ui| {
+                                    ui.set_width(col2_w);
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(RichText::new("Tổ Hợp Phím (Combo)").strong().size(12.5).color(TEXT_PRIMARY));
+                                        if let Some(ref lc) = macro_snap.live_combo {
+                                            let (bg, fg) = w::severity_badge_colors(lc.severity);
+                                            w::pill_badge(ui, &format!("{} bước", lc.step_count), bg, fg);
+                                        }
+                                    });
+                                    if let Some(ref lc) = macro_snap.live_combo {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{}  •  {:.1}/s • TB {:.1}ms (±{:.2}ms)",
+                                                lc.sequence_label, lc.actions_per_sec, lc.avg_step_ms, lc.rhythm_stddev_ms
+                                            ))
+                                            .size(11.5)
+                                            .color(INFO_FG),
+                                        );
+                                        ui.add_space(4.0);
+                                        draw_interval_bars(
+                                            ui,
+                                            &lc.recent_intervals_ms,
+                                            if lc.severity >= Severity::High { DANGER_RED } else { ACCENT_BLUE },
+                                            col2_w.max(160.0),
+                                            42.0,
+                                        );
+                                    } else {
+                                        ui.label(
+                                            RichText::new("Chờ tổ hợp phím...")
+                                                .size(11.5)
+                                                .color(TEXT_MUTED),
+                                        );
+                                    }
+                                });
+                        });
+                    },
+                );
+
+                ui.add_space(12.0);
+
+                // UNIFIED CARD 3: COMPACT KERNEL SHIELD + HARDWARE + TOURNAMENT SESSION PROOF & HWID
+                w::titled_card(
+                    ui,
+                    "Lá Chắn Hệ Thống, Phần Cứng & Bằng Chứng Phiên Thi Đấu",
+                    None,
+                    |ui| {
+                        // Row 0: Live Roblox Active Guard + Self-Hardening DACL/Anti-Delete Status Strip
+                        ui.horizontal_wrapped(|ui| {
+                            if rblx_snap.roblox_running {
+                                let pids_str = rblx_snap
+                                    .roblox_pids
+                                    .iter()
+                                    .map(|p| p.to_string())
+                                    .collect::<Vec<_>>()
+                                    .join(",");
+                                let has_blocks = !rblx_snap.events.is_empty();
+                                w::pill_badge(
+                                    ui,
+                                    &format!(
+                                        "● ROBLOX GUARD: ĐANG BẢO VỆ (PID {} • {} DLL gốc • Chặn: {})",
+                                        pids_str,
+                                        rblx_snap.baseline_dll_count,
+                                        rblx_snap.total_blocked_count
+                                    ),
+                                    if has_blocks { DANGER_RED } else { SAFE_BG },
+                                    if has_blocks { Color32::WHITE } else { SAFE_FG },
                                 );
-                                if ui.button("Cài đặt Discord Webhook ngay →").clicked() {
-                                    self.page = NavPage::Webhook;
+                            } else {
+                                w::pill_badge(
+                                    ui,
+                                    "○ ROBLOX GUARD: SẴN SÀNG",
+                                    INFO_BG,
+                                    INFO_FG,
+                                );
+                            }
+                            w::pill_badge(
+                                ui,
+                                if ac_snap.integrity.dacl_hardened && ac_snap.integrity.exe_delete_locked {
+                                    "DACL + FileLock: BẬT"
+                                } else if ac_snap.integrity.exe_delete_locked {
+                                    "FileLock: BẬT"
+                                } else {
+                                    "Chế độ thường"
+                                },
+                                if ac_snap.integrity.exe_delete_locked { SAFE_BG } else { BG_CARD_ALT },
+                                if ac_snap.integrity.exe_delete_locked { SAFE_FG } else { TEXT_MUTED },
+                            );
+                            if ac_snap.integrity.clock_tamper_detected {
+                                w::pill_badge(ui, "LỖI CHỈNH ĐỒNG HỒ!", DANGER_RED, Color32::WHITE);
+                            }
+                        });
+                        ui.add_space(6.0);
+
+                        // Row 1: Kernel Shield & Self-Protection pills
+                        if let Some(ref deep) = deep_opt {
+                            let si = &deep.system_integrity;
+                            ui.horizontal_wrapped(|ui| {
+                                let sb = match si.secure_boot_enabled {
+                                    Some(true) => ("Secure Boot: BẬT", SAFE_BG, SAFE_FG),
+                                    Some(false) => ("Secure Boot: TẮT", WARN_BG, WARN_FG),
+                                    None => ("Secure Boot: Legacy", BG_CARD_ALT, TEXT_MUTED),
+                                };
+                                w::pill_badge(ui, sb.0, sb.1, sb.2);
+                                w::pill_badge(
+                                    ui,
+                                    if si.hvci_enabled { "HVCI: BẬT" } else { "HVCI: TẮT" },
+                                    if si.hvci_enabled { SAFE_BG } else { WARN_BG },
+                                    if si.hvci_enabled { SAFE_FG } else { WARN_FG },
+                                );
+                                w::pill_badge(
+                                    ui,
+                                    if si.test_signing_enabled || si.debug_mode_enabled {
+                                        "Test-Signing: BẬT!"
+                                    } else {
+                                        "Test-Signing: TẮT"
+                                    },
+                                    if si.test_signing_enabled || si.debug_mode_enabled {
+                                        DANGER_RED
+                                    } else {
+                                        SAFE_BG
+                                    },
+                                    if si.test_signing_enabled || si.debug_mode_enabled {
+                                        Color32::WHITE
+                                    } else {
+                                        SAFE_FG
+                                    },
+                                );
+                                w::pill_badge(
+                                    ui,
+                                    if self_ok { "Tự bảo vệ & Watchdog OK" } else { "CẢNH BÁO ANTI-BYPASS!" },
+                                    if self_ok { SAFE_BG } else { DANGER_RED },
+                                    if self_ok { SAFE_FG } else { Color32::WHITE },
+                                );
+
+                                if !si.hvci_enabled && ui.small_button("Bật HVCI").clicked() {
+                                    kernel_hw_audit::open_core_isolation_settings();
+                                    self.toast_msg = "Đã mở Windows Security → Core Isolation.".to_string();
+                                }
+                                if si.is_uefi && si.secure_boot_enabled == Some(false) {
+                                    if !self.confirm_uefi_reboot {
+                                        if ui.small_button("Vào BIOS bật Secure Boot").clicked() {
+                                            self.confirm_uefi_reboot = true;
+                                        }
+                                    } else {
+                                        if ui.small_button("Xác nhận Restart BIOS (5s)").clicked() {
+                                            self.confirm_uefi_reboot = false;
+                                            match kernel_hw_audit::reboot_to_uefi_bios() {
+                                                Ok(()) => self.toast_msg = "Máy sẽ khởi động lại vào BIOS sau 5 giây!".to_string(),
+                                                Err(e) => self.toast_msg = e,
+                                            }
+                                        }
+                                        if ui.small_button("Hủy").clicked() {
+                                            self.confirm_uefi_reboot = false;
+                                        }
+                                    }
                                 }
                             });
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new(format!(
+                                    "Kiểm tra: {} Driver • {} PCIe • {} COM • {} chuột • {} Event 7045 • {} BAM  |  PC Check: CPU {:.1}% • RAM {:.0} MB",
+                                    deep.total_drivers_checked,
+                                    deep.hardware_report.total_pci_checked,
+                                    deep.hardware_report.total_serial_ports,
+                                    mouse_rep.total_physical_mice,
+                                    deep.recent_driver_installs.len(),
+                                    deep.recent_closed_apps.len(),
+                                    ac_snap.cpu_percent,
+                                    ac_snap.ram_mb
+                                ))
+                                .size(11.5)
+                                .color(TEXT_MUTED),
+                            );
+                        } else {
+                            ui.label(RichText::new("Đang quét Lá chắn Kernel & phần cứng DMA/COM...").size(12.0).color(TEXT_MUTED));
+                        }
+
+                        ui.add_space(6.0);
+                        ui.separator();
+                        ui.add_space(6.0);
+
+                        // Row 2: Tournament Session Proof & HWID compact bar
+                        let hwid_short = &ac_snap.hwid.composite_hwid[..ac_snap.hwid.composite_hwid.len().min(16)];
+                        ui.horizontal_wrapped(|ui| {
+                            w::pill_badge(ui, &ac_snap.session.proof_code, PURPLE_BG, PURPLE_FG);
+                            ui.label(
+                                RichText::new(format!("HWID: {}...", hwid_short))
+                                    .monospace()
+                                    .size(11.5)
+                                    .color(INFO_FG),
+                            );
+                            if ui.small_button("Copy HWID").clicked() {
+                                let _ = win_api::clipboard_set_text(&ac_snap.hwid.composite_hwid);
+                                self.toast_msg = "Đã sao chép HWID SHA-256!".to_string();
+                            }
+                            if ui.small_button("Copy Bằng Chứng").clicked() {
+                                let txt = format!(
+                                    "PC Check Pro v2.6 | Player={} | Build={} | Session={} | Match={} | Uptime={} | Risk={}/100 (Peak={}/100) | HWID={} | {}",
+                                    self.config.player_tag,
+                                    ac_snap.integrity.exe_sha256_short,
+                                    ac_snap.session.session_id,
+                                    if ac_snap.session.match_code.is_empty() { "-" } else { &ac_snap.session.match_code },
+                                    ac_snap.session.uptime_formatted,
+                                    ac_snap.risk_score,
+                                    ac_snap.session.peak_risk_score,
+                                    hwid_short,
+                                    ac_snap.session.proof_code
+                                );
+                                let _ = win_api::clipboard_set_text(&txt);
+                                self.toast_msg = "Đã sao chép Bằng Chứng Phiên vào Clipboard!".to_string();
+                            }
+                            ui.add_space(4.0);
+                            ui.label(RichText::new("Mã trận:").size(11.5).color(TEXT_SECONDARY));
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.config.match_code)
+                                    .desired_width(115.0)
+                                    .hint_text("GIAI-A1"),
+                            );
+                            if ui.small_button("Lưu").clicked() {
+                                self.save_and_apply_config();
+                            }
+                            if !self.config.webhook_url.trim().is_empty()
+                                && ui.small_button("Chốt Phiên Discord").clicked()
+                            {
+                                self.ac_guard.mark_session_heartbeat_sent();
+                                self.last_session_hb_sent = std::time::Instant::now();
+                                self.webhook.send(WebhookCommand::SendSessionProof {
+                                    anticheat: self.ac_snapshot.clone(),
+                                    deep: self.deep_result.clone(),
+                                    game: self.snapshot.game_detected.clone(),
+                                    is_periodic: false,
+                                });
+                                self.toast_msg = "Đã gửi Bằng Chứng Phiên lên Discord!".to_string();
+                            }
                         });
-                }
+                    },
+                );
             });
     }
 
-    // ==================== SCREEN 2: ỨNG DỤNG ĐANG CHẠY ====================
-    fn render_apps_page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+    // ==================== SCREEN 2: ỨNG DỤNG & ICON (HUB WITH 2 SUB-TABS) ====================
+    fn render_apps_hub_page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         w::page_header(
             ui,
-            "Ứng Dụng & Tiến Trình Đang Hoạt Động",
-            "Hiển thị trực tiếp biểu tượng (.ico), tên gốc bên trong file (chống đổi tên), chữ ký số và dấu hiệu sửa RAM.",
+            "Ứng Dụng Đang Chạy & Soi Icon / Logo",
+            "Danh tính PE, chữ ký số & bóc tách Icon/Logo.",
         );
+
+        ui.horizontal_wrapped(|ui| {
+            if w::subtab_pill(
+                ui,
+                self.apps_subtab == AppsSubTab::ProcessList,
+                "Ứng Dụng Đang Chạy",
+                Some((
+                    if self.snapshot.high_risk_count > 0 {
+                        self.snapshot.high_risk_count
+                    } else {
+                        self.snapshot.hidden_background_apps
+                    },
+                    self.snapshot.high_risk_count > 0,
+                )),
+            ) {
+                self.apps_subtab = AppsSubTab::ProcessList;
+            }
+            if w::subtab_pill(
+                ui,
+                self.apps_subtab == AppsSubTab::IconGrid,
+                "Lưới Icon & Logo (Chống Đổi Tên)",
+                if self.snapshot.renamed_app_count > 0 {
+                    Some((self.snapshot.renamed_app_count, true))
+                } else {
+                    None
+                },
+            ) {
+                self.apps_subtab = AppsSubTab::IconGrid;
+            }
+        });
+        ui.add_space(10.0);
+
+        match self.apps_subtab {
+            AppsSubTab::ProcessList => self.render_apps_page(ui, ctx),
+            AppsSubTab::IconGrid => self.render_icons_and_logos_page(ui, ctx),
+        }
+    }
+
+    fn render_apps_page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
 
         ui.horizontal_wrapped(|ui| {
             if w::filter_pill(
@@ -1924,7 +2790,8 @@ impl PcCheckApp {
                     {
                         self.selected_asset_path = Some(proc.path.clone());
                         self.load_full_assets_async(&proc.path, ctx);
-                        self.page = NavPage::IconsAndLogos;
+                        self.page = NavPage::Apps;
+                        self.apps_subtab = AppsSubTab::IconGrid;
                     }
                 });
 
@@ -1966,7 +2833,7 @@ impl PcCheckApp {
                 w::titled_card(
                     ui,
                     "Danh tính thật bên trong file (Chống đổi tên)",
-                    Some("Đọc trực tiếp từ cấu trúc PE (.rsrc / Debug PDB / Chữ ký số) — không thể che giấu bằng cách đổi tên file."),
+                    None,
                     |ui| {
                         render_identity_grid(ui, &proc);
                     },
@@ -2081,13 +2948,8 @@ impl PcCheckApp {
             });
     }
 
-    // ==================== SCREEN 3: SOI ICON & LOGO (ANTI-RENAME GALLERY) ====================
+    // ==================== SUB-TAB: SOI ICON & LOGO (ANTI-RENAME GALLERY) ====================
     fn render_icons_and_logos_page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        w::page_header(
-            ui,
-            "Soi Icon (.ico) & Logo Bên Trong Ứng Dụng Đang Mở",
-            "Bóc tách trực tiếp toàn bộ icon, bitmap, logo PNG và tên gốc PE của từng app đang chạy — phát hiện ngay file hack đổi tên giả dạng.",
-        );
 
         ui.horizontal_wrapped(|ui| {
             if w::filter_pill(ui, self.asset_filter == AssetFilter::AllRunning, "Tất cả app đang chạy") {
@@ -2311,7 +3173,7 @@ impl PcCheckApp {
                         w::titled_card(
                             ui,
                             &format!("Danh tính thật: {}", p.name),
-                            Some("Đối chiếu tên file đang mở với thông tin gốc nhúng bên trong tệp thực thi."),
+                            None,
                             |ui| {
                                 render_identity_grid(ui, p);
                                 ui.add_space(6.0);
@@ -2322,6 +3184,7 @@ impl PcCheckApp {
                                     if ui.button("Xem chi tiết tiến trình").clicked() {
                                         self.selected_pid = Some(p.pid);
                                         self.page = NavPage::Apps;
+                                        self.apps_subtab = AppsSubTab::ProcessList;
                                     }
                                 });
                             },
@@ -2335,8 +3198,8 @@ impl PcCheckApp {
 
                     w::titled_card(
                         ui,
-                        "Toàn bộ Icon (.ico) & Logo (.png / .bmp) tìm thấy trong app",
-                        Some("Bấm vào bất kỳ hình ảnh nào để phóng to kiểm tra chi tiết (nền trung tính giúp nhìn rõ cả logo trắng và logo đen)."),
+                        "Icon (.ico) & Logo (.png / .bmp) trong app",
+                        None,
                         |ui| {
                             if is_loading {
                                 ui.label(RichText::new("Đang bóc tách toàn bộ Icon & Logo từ tài nguyên PE...").color(INFO_FG));
@@ -2484,1071 +3347,12 @@ impl PcCheckApp {
         }
     }
 
-    // ==================== SCREEN: MACRO PHÍM & CHUỘT (ZERO DISK SCAN!) ====================
-    fn render_mouse_and_macro_page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        w::page_header(
-            ui,
-            "Phát Hiện Macro Spam Phím (R, Space, Combo...), Phần Mềm Chuột & Input Ảo",
-            "Giám sát nhịp bấm bàn phím/chuột trực tiếp qua Windows Raw Input (0% lag game, không dùng Hook tránh báo nhầm AV) + soi phần mềm hãng chuột & USB/HID.",
-        );
-
-        ui.horizontal_wrapped(|ui| {
-            if w::primary_button(ui, "↻ Kiểm tra lại Chuột & Macro", ACCENT_BLUE, true) {
-                self.mouse_report = mouse_monitor::run_live_mouse_audit(&self.snapshot.processes);
-                self.toast_msg = format!(
-                    "Đã kiểm tra Chuột & Macro ({} ms) — {} cảnh báo spam phím, {} app chuột/macro, {} driver ảo.",
-                    self.mouse_report.duration_ms,
-                    self.macro_snapshot.alerts.len(),
-                    self.mouse_report.running_mouse_apps.len(),
-                    self.mouse_report.virtual_input_drivers.len()
-                );
-            }
-            if !self.config.webhook_url.is_empty()
-                && w::primary_button(
-                    ui,
-                    "Gửi kết quả Chuột/Macro lên Discord",
-                    Color32::from_rgb(79, 70, 229),
-                    true,
-                )
-            {
-                self.webhook
-                    .send(WebhookCommand::NotifyMouseAlert(self.mouse_report.clone()));
-                if let Some(latest) = self.macro_snapshot.alerts.first() {
-                    self.webhook
-                        .send(WebhookCommand::NotifyMacroSpam(latest.clone()));
-                }
-                self.toast_msg = "Đã gửi báo cáo Macro Phím & Chuột về Discord!".to_string();
-            }
-            ui.label(
-                RichText::new(format!(
-                    "Phát hiện spam phím: {}  •  Tín hiệu SendInput: {}  •  Chuột vật lý: {}  •  Chuột ảo/Spoof: {}",
-                    self.macro_snapshot.alerts.len(),
-                    self.macro_snapshot.total_injected_events,
-                    self.mouse_report.total_physical_mice,
-                    self.mouse_report.total_virtual_or_spoof_mice
-                ))
-                .size(12.0)
-                .color(TEXT_MUTED),
-            );
-        });
-
-        ui.add_space(10.0);
-
-        let report = self.mouse_report.clone();
-        let macro_snap = self.macro_snapshot.clone();
-
-        egui::ScrollArea::vertical()
-            .id_salt("mouse_macro_scroll")
-            .auto_shrink([false; 2])
-            .show(ui, |ui| {
-                // Warning Summary Banner
-                if !report.warnings.is_empty() || !macro_snap.alerts.is_empty() {
-                    let banner_w = (ui.available_width() - 30.0).max(200.0);
-                    let is_crit = self.has_critical_mouse_alert();
-                    egui::Frame::default()
-                        .fill(if is_crit { DANGER_BG } else { WARN_BG })
-                        .stroke(Stroke::new(
-                            1.5_f32,
-                            if is_crit { DANGER_RED } else { WARN_AMBER },
-                        ))
-                        .corner_radius(CornerRadius::same(10))
-                        .inner_margin(Margin::same(12))
-                        .show(ui, |ui| {
-                            ui.set_width(banner_w);
-                            for a in macro_snap.alerts.iter().take(3) {
-                                ui.label(
-                                    RichText::new(format!(
-                                        "⚠ [{}] {} — {}",
-                                        a.trigger_kind.label_vi(),
-                                        a.key_name,
-                                        a.detail
-                                    ))
-                                    .color(DANGER_FG)
-                                    .strong()
-                                    .size(12.5),
-                                );
-                            }
-                            for warn in &report.warnings {
-                                ui.label(
-                                    RichText::new(format!("⚠ {}", warn))
-                                        .color(if is_crit { DANGER_FG } else { WARN_FG })
-                                        .strong()
-                                        .size(12.5),
-                                );
-                            }
-                        });
-                    ui.add_space(10.0);
-                }
-
-                // 1. LIVE REAL-TIME KEYBOARD & MOUSE MACRO SPAM DETECTOR (Spam R, Space, Click, Combo...)
-                w::titled_card(
-                    ui,
-                    &format!(
-                        "1. Phát hiện Macro Spam Phím & Chuột Thời Gian Thực ({} cảnh báo)",
-                        macro_snap.alerts.len()
-                    ),
-                    Some("Bắt trực tiếp spam phím R hoặc bất kỳ phím/chuột/combo nào ngay cả khi đang chơi game toàn màn hình: vượt giới hạn tốc độ con người (≥16–20 phím/s), nhịp đều bất thường kiểu máy (StdDev/MAD < 3–5ms), xung nhấn siêu ngắn (≤14ms) hoặc phím giả lập SendInput/AHK."),
-                    |ui| {
-                        // Control bar
-                        ui.horizontal_wrapped(|ui| {
-                            if macro_snap.active && macro_snap.hook_ready {
-                                w::pill_badge(ui, "● ĐANG GIÁM SÁT NỀN (RAW INPUT)", SAFE_BG, SAFE_FG);
-                            } else if !macro_snap.active {
-                                w::pill_badge(ui, "ĐANG TẠM DỪNG", WARN_BG, WARN_FG);
-                            } else {
-                                w::pill_badge(ui, "CHƯA SẴN SÀNG", DANGER_BG, DANGER_FG);
-                            }
-
-                            let toggle_lbl = if self.macro_monitor.is_enabled() {
-                                "Tạm dừng nghe phím"
-                            } else {
-                                "Bật lại giám sát phím"
-                            };
-                            if ui.small_button(toggle_lbl).clicked() {
-                                let next = !self.macro_monitor.is_enabled();
-                                self.macro_monitor.set_enabled(next);
-                                self.toast_msg = if next {
-                                    "Đã bật giám sát Macro spam phím & chuột nền.".to_string()
-                                } else {
-                                    "Đã tạm dừng giám sát Macro spam phím & chuột.".to_string()
-                                };
-                            }
-                            if ui.small_button("Xóa lịch sử cảnh báo").clicked() {
-                                self.macro_monitor.clear();
-                                self.toast_msg = "Đã xóa lịch sử đo nhịp spam phím & chuột.".to_string();
-                            }
-                            ui.label(
-                                RichText::new("Tự lọc giữ lì phím (Windows auto-repeat) • Không lưu văn bản/mật khẩu")
-                                    .size(11.5)
-                                    .color(TEXT_MUTED),
-                            );
-                        });
-
-                        ui.add_space(8.0);
-
-                        // Live Active Spam Telemetry Box + Tap-Interval Bar Graph
-                        let box_w = (ui.available_width() - 24.0).max(240.0);
-                        egui::Frame::default()
-                            .fill(Color32::from_rgb(13, 19, 31))
-                            .stroke(Stroke::new(
-                                1.2_f32,
-                                match macro_snap.live_key.as_ref().map(|k| k.severity) {
-                                    Some(Severity::Critical) => DANGER_RED,
-                                    Some(Severity::High | Severity::Medium) => WARN_AMBER,
-                                    _ => BORDER_SUBTLE,
-                                },
-                            ))
-                            .corner_radius(CornerRadius::same(9))
-                            .inner_margin(Margin::same(12))
-                            .show(ui, |ui| {
-                                ui.set_width(box_w);
-                                if let Some(ref lk) = macro_snap.live_key {
-                                    let (bg, fg) = w::severity_badge_colors(lk.severity);
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.label(
-                                            RichText::new(format!("Phím đang spam gần nhất: {}", lk.key_name))
-                                                .strong()
-                                                .size(14.0)
-                                                .color(TEXT_PRIMARY),
-                                        );
-                                        w::pill_badge(ui, &lk.status_text, bg, fg);
-                                        if lk.is_software_injected {
-                                            w::pill_badge(ui, "GIẢ LẬP SendInput (hDevice=0)", DANGER_RED, Color32::WHITE);
-                                        }
-                                    });
-                                    ui.add_space(4.0);
-                                    let sd_str = lk
-                                        .stddev_ms
-                                        .map(|v| format!("±{:.2} ms", v))
-                                        .unwrap_or_else(|| "Đang đo...".to_string());
-                                    let mad_str = lk
-                                        .mad_ms
-                                        .map(|v| format!("±{:.2} ms", v))
-                                        .unwrap_or_else(|| "-".to_string());
-                                    let ent_str = lk
-                                        .entropy_bits
-                                        .map(|v| format!("{:.2} bit", v))
-                                        .unwrap_or_else(|| "-".to_string());
-                                    let hold_str = match (lk.avg_hold_ms, lk.hold_stddev_ms) {
-                                        (Some(hm), Some(hs)) => format!("{:.1} ms (±{:.1} ms)", hm, hs),
-                                        _ => "Đang đo...".to_string(),
-                                    };
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "Tốc độ: {:.1} lần/s (Đỉnh: {:.1}/s)  •  Khoảng cách TB: {:.1} ms  •  StdDev: {}  •  MAD: {}  •  Entropy: {}  •  Giữ phím: {}  •  Mẫu: {}",
-                                            lk.current_rate_per_sec,
-                                            lk.peak_rate_per_sec,
-                                            lk.avg_interval_ms,
-                                            sd_str,
-                                            mad_str,
-                                            ent_str,
-                                            hold_str,
-                                            lk.burst_taps
-                                        ))
-                                        .size(12.0)
-                                        .color(TEXT_SECONDARY),
-                                    );
-                                    ui.add_space(6.0);
-                                    let bar_col = match lk.severity {
-                                        Severity::Critical => DANGER_RED,
-                                        Severity::High => WARN_AMBER,
-                                        Severity::Medium => Color32::from_rgb(250, 204, 21),
-                                        _ => SAFE_GREEN,
-                                    };
-                                    draw_interval_bars(
-                                        ui,
-                                        &lk.recent_intervals_ms,
-                                        bar_col,
-                                        (box_w - 4.0).max(200.0),
-                                        58.0,
-                                    );
-                                    ui.label(
-                                        RichText::new("Biểu đồ khoảng cách giữa các lần nhấn (ms): Người thật có các cột cao thấp lệch nhau tự nhiên • Macro tạo các cột bằng phẳng như thước kẻ hoặc thấp dưới vạch đỏ 50ms (20 phím/s).")
-                                            .size(11.0)
-                                            .color(TEXT_MUTED),
-                                    );
-                                } else {
-                                    ui.label(
-                                        RichText::new("Chưa ghi nhận chuỗi spam phím/chuột nào — hãy thử bấm liên tục phím R (hoặc bất kỳ phím/chuột nào, kể cả khi đang mở game).")
-                                            .size(12.5)
-                                            .color(TEXT_SECONDARY),
-                                    );
-                                    ui.label(
-                                        RichText::new("Ngưỡng cảnh báo: Spam ≥ 16–20 phím/s (vượt giới hạn con người), hoặc nhịp lặp đều tăm tắp (StdDev ≤ 3.2–5.2ms / MAD ≤ 1.6ms qua ≥ 10 nhịp), xung nhấn ≤ 14ms, combo lặp đều, hoặc tín hiệu giả lập SendInput.")
-                                            .size(11.5)
-                                            .color(TEXT_MUTED),
-                                    );
-                                }
-                            });
-
-                        ui.add_space(8.0);
-
-                        // Alert History List
-                        if macro_snap.alerts.is_empty() {
-                            ui.label(
-                                RichText::new("✓ Sạch: Chưa phát hiện hành vi Macro spam phím R hay spam phím/chuột bất thường nào.")
-                                    .color(SAFE_FG),
-                            );
-                        } else {
-                            for alert in &macro_snap.alerts {
-                                let (bg, fg) = w::severity_badge_colors(alert.severity);
-                                ui.horizontal_wrapped(|ui| {
-                                    w::pill_badge(ui, alert.trigger_kind.label_vi(), bg, fg);
-                                    ui.label(
-                                        RichText::new(&alert.key_name)
-                                            .strong()
-                                            .size(13.5)
-                                            .color(TEXT_PRIMARY),
-                                    );
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "Đỉnh {:.1}/s  •  TB {:.1}ms (±{:.2}ms, MAD ±{:.2}ms)  •  Lặp x{}  •  Lúc {}",
-                                            alert.peak_rate_per_sec,
-                                            alert.avg_interval_ms,
-                                            alert.stddev_ms,
-                                            alert.mad_ms,
-                                            alert.repeat_hits,
-                                            alert.detected_at
-                                        ))
-                                        .size(11.5)
-                                        .color(TEXT_MUTED),
-                                    );
-                                    if !self.config.webhook_url.is_empty()
-                                        && ui.small_button("Gửi Discord").clicked()
-                                    {
-                                        self.webhook
-                                            .send(WebhookCommand::NotifyMacroSpam(alert.clone()));
-                                        self.toast_msg = format!(
-                                            "Đã gửi cảnh báo Macro {} về Discord!",
-                                            alert.key_name
-                                        );
-                                    }
-                                });
-                                ui.label(
-                                    RichText::new(&alert.detail)
-                                        .size(12.0)
-                                        .color(if alert.severity == Severity::Critical {
-                                            DANGER_FG
-                                        } else {
-                                            WARN_FG
-                                        }),
-                                );
-                                if !alert.recent_intervals_ms.is_empty() {
-                                    let spark_w = (ui.available_width() - 10.0).clamp(180.0, 420.0);
-                                    draw_interval_bars(
-                                        ui,
-                                        &alert.recent_intervals_ms,
-                                        if alert.severity == Severity::Critical {
-                                            DANGER_RED
-                                        } else {
-                                            WARN_AMBER
-                                        },
-                                        spark_w,
-                                        34.0,
-                                    );
-                                }
-                                ui.separator();
-                            }
-                        }
-                    },
-                );
-
-                ui.add_space(10.0);
-
-                // 2. Running Mouse Brand Suites & Macro / AutoClick Tools
-                w::titled_card(
-                    ui,
-                    &format!(
-                        "2. Phần mềm Chuột Hãng & Công cụ Macro / AutoClick đang chạy ({})",
-                        report.running_mouse_apps.len()
-                    ),
-                    Some("Bắt cả phần mềm chính hãng (Logitech G HUB Lua, Razer Synapse, Bloody 7, Glorious, VXE/ATK, Attack Shark...) lẫn AutoHotkey, X-Mouse, reWASD, AutoClicker — kể cả khi bị đổi tên file!"),
-                    |ui| {
-                        if report.running_mouse_apps.is_empty() {
-                            ui.label(
-                                RichText::new("✓ Sạch: Không có phần mềm chuột hãng hay công cụ Macro / Auto-Click nào đang chạy.")
-                                    .color(SAFE_FG),
-                            );
-                        } else {
-                            for app in &report.running_mouse_apps {
-                                let icon_tex = self.ensure_main_icon_texture(ctx, &app.path);
-                                ui.horizontal(|ui| {
-                                    draw_icon_slot(ui, icon_tex.as_ref(), 26.0);
-                                    ui.vertical(|ui| {
-                                        ui.horizontal_wrapped(|ui| {
-                                            let (bg, fg) = w::severity_badge_colors(app.severity);
-                                            w::pill_badge(ui, &app.category, bg, fg);
-                                            ui.label(RichText::new(&app.brand_or_tool).strong().size(13.5).color(TEXT_PRIMARY));
-                                            ui.label(
-                                                RichText::new(format!("({} • PID {})", app.process_name, app.pid))
-                                                    .size(11.5)
-                                                    .color(TEXT_MUTED),
-                                            );
-                                            if !app.path.is_empty() && ui.small_button("Mở thư mục").clicked() {
-                                                win_api::open_folder_and_select(&app.path);
-                                            }
-                                            if !app.path.is_empty() && ui.small_button("Soi Icon/Logo").clicked() {
-                                                self.selected_asset_path = Some(app.path.clone());
-                                                self.load_full_assets_async(&app.path, ctx);
-                                                self.page = NavPage::IconsAndLogos;
-                                            }
-                                            if ui.small_button("Đóng app này").clicked() {
-                                                match win_api::terminate_process_by_pid(app.pid) {
-                                                    Ok(()) => {
-                                                        self.toast_msg = format!("Đã đóng {}.", app.process_name);
-                                                        self.manual_scan_trigger.store(true, Ordering::Relaxed);
-                                                    }
-                                                    Err(e) => self.toast_msg = e,
-                                                }
-                                            }
-                                        });
-                                        ui.label(
-                                            RichText::new(&app.risk_note)
-                                                .size(12.0)
-                                                .color(if app.severity >= Severity::High { DANGER_FG } else { WARN_FG }),
-                                        );
-                                    });
-                                });
-                                ui.separator();
-                            }
-                        }
-                    },
-                );
-
-                ui.add_space(10.0);
-
-                // 3. Kernel Virtual Input / Macro Drivers (Interception / ViGEmBus / HidHide / reWASD / DD / G HUB Virtual)
-                w::titled_card(
-                    ui,
-                    &format!("3. Driver Chuột Ảo & Kernel Input đang nạp ({})", report.virtual_input_drivers.len()),
-                    Some("Phát hiện Interception (mouse.sys/keyboard.sys), DD Virtual, reWASD, ViGEmBus, HidHide, RawAccel và driver chuột ảo của hãng."),
-                    |ui| {
-                        if report.virtual_input_drivers.is_empty() {
-                            ui.label(
-                                RichText::new("✓ Sạch: Không phát hiện Driver chuột ảo hay Interception kernel input nào.")
-                                    .color(SAFE_FG),
-                            );
-                        } else {
-                            for d in &report.virtual_input_drivers {
-                                let (bg, fg) = w::severity_badge_colors(d.severity);
-                                ui.horizontal_wrapped(|ui| {
-                                    w::pill_badge(ui, w::severity_friendly_vi(d.severity), bg, fg);
-                                    ui.label(RichText::new(&d.label).strong().color(TEXT_PRIMARY));
-                                    ui.label(RichText::new(format!("({})", d.name)).size(11.5).color(TEXT_MUTED));
-                                });
-                                ui.label(RichText::new(&d.detail).size(12.0).color(TEXT_SECONDARY));
-                                ui.separator();
-                            }
-                        }
-                    },
-                );
-
-                ui.add_space(10.0);
-
-                // 4. Live Connected USB/HID Mice & Hardware Spoof (Arduino / Teensy / Pico / Bloody)
-                w::titled_card(
-                    ui,
-                    &format!("4. Thiết bị Chuột USB / HID đang cắm vào máy ({})", report.connected_mice.len()),
-                    Some("Đọc trực tiếp từ Windows Raw Input — nhận diện hãng chuột thật, chuột Bloody có chip nhớ ghìm tâm, chuột ảo và mạch Arduino/Teensy/Pico giả lập chuột."),
-                    |ui| {
-                        if report.connected_mice.is_empty() {
-                            ui.label(RichText::new("Không đọc được thiết bị chuột HID.").color(TEXT_MUTED));
-                        } else {
-                            for m in &report.connected_mice {
-                                let (bg, fg) = w::severity_badge_colors(m.severity);
-                                ui.horizontal_wrapped(|ui| {
-                                    let tag = if m.is_hardware_spoof_risk {
-                                        "PHẦN CỨNG CHEAT/SPOOF!"
-                                    } else if m.is_virtual {
-                                        "CHUỘT ẢO"
-                                    } else if m.is_onboard_macro_brand {
-                                        "CHIP NHỚ MACRO"
-                                    } else {
-                                        "Chuột chuẩn"
-                                    };
-                                    w::pill_badge(ui, tag, bg, fg);
-                                    ui.label(RichText::new(&m.vendor_name).strong().color(TEXT_PRIMARY));
-                                    if !m.vid.is_empty() {
-                                        ui.label(
-                                            RichText::new(format!(
-                                                "VID:{} PID:{}  •  {} nút",
-                                                m.vid, m.pid_hex, m.button_count
-                                            ))
-                                            .size(11.5)
-                                            .color(TEXT_MUTED),
-                                        );
-                                    }
-                                });
-                                ui.label(
-                                    RichText::new(&m.note)
-                                        .size(12.0)
-                                        .color(if m.severity >= Severity::High { DANGER_FG } else { TEXT_SECONDARY }),
-                                );
-                                ui.separator();
-                            }
-                        }
-                    },
-                );
-
-                ui.add_space(10.0);
-
-                // 5. Interactive Live Onboard Macro / CPS Consistency & No-Recoil Pull Test Pad!
-                w::titled_card(
-                    ui,
-                    "5. Kiểm tra trực tiếp Macro lưu trong chip chuột (Test CPS & Chống Ghìm Tâm)",
-                    Some("Bắt được cả Macro lưu cứng trong bộ nhớ chuột (Bloody Core 3/4, Logitech Onboard...) khi người chơi đã tắt phần mềm hãng! Yêu cầu người chơi bấm liên tục hoặc bấm giữ chuột trái vào ô bên dưới."),
-                    |ui| {
-                        let pad_w = (ui.available_width() - 4.0).max(260.0);
-                        let (rect, resp) = ui.allocate_exact_size(
-                            Vec2::new(pad_w, 118.0),
-                            egui::Sense::click_and_drag(),
-                        );
-
-                        if resp.clicked() || (resp.hovered() && ui.input(|i| i.pointer.primary_pressed())) {
-                            self.mouse_test.record_click();
-                        }
-
-                        // Detect straight-down automatic recoil pull while holding left mouse button!
-                        if resp.hovered() && ui.input(|i| i.pointer.primary_down()) {
-                            if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
-                                match self.mouse_test.hold_start_pos {
-                                    None => {
-                                        self.mouse_test.hold_start_pos = Some(pos);
-                                        self.mouse_test.hold_downward_px = 0.0;
-                                        self.mouse_test.hold_horiz_px = 0.0;
-                                    }
-                                    Some(start) => {
-                                        let dy = pos.y - start.y;
-                                        let dx = (pos.x - start.x).abs();
-                                        if dy > self.mouse_test.hold_downward_px {
-                                            self.mouse_test.hold_downward_px = dy;
-                                            self.mouse_test.hold_horiz_px = dx;
-                                        }
-                                        if dy >= 22.0 && dx <= (dy * 0.25).max(3.0) {
-                                            self.mouse_test.recoil_pull_detected = true;
-                                        }
-                                    }
-                                }
-                            }
-                        } else {
-                            self.mouse_test.hold_start_pos = None;
-                        }
-
-                        let pad_border = if self.mouse_test.macro_cadence_detected
-                            || self.mouse_test.recoil_pull_detected
-                        {
-                            DANGER_RED
-                        } else if resp.hovered() {
-                            ACCENT_BLUE
-                        } else {
-                            BORDER_SUBTLE
-                        };
-
-                        ui.painter().rect(
-                            rect,
-                            CornerRadius::same(10),
-                            Color32::from_rgb(13, 19, 31),
-                            Stroke::new(1.5_f32, pad_border),
-                            egui::StrokeKind::Inside,
-                        );
-
-                        let cps = self.mouse_test.current_cps();
-                        let verdict_txt = if self.mouse_test.recoil_pull_detected {
-                            "CẢNH BÁO: PHÁT HIỆN CHUỘT TỰ KÉO XUỐNG THẲNG TẮP KHI GIỮ NÚT (NO-RECOIL MACRO)!"
-                        } else if self.mouse_test.macro_cadence_detected {
-                            "CẢNH BÁO: NHỊP CLICK ĐỀU TĂM TẮP HOẶC CPS QUÁ CAO (NGHI VẤN AUTO-CLICK / MACRO)!"
-                        } else if self.mouse_test.total_clicks >= 8 {
-                            "✓ Nhịp click tự nhiên — chưa thấy dấu hiệu Auto-Click hay Ghìm tâm tự động."
-                        } else {
-                            "BẤM LIÊN TỤC (hoặc BẤM GIỮ CHUỘT TRÁI ĐỨNG YÊN) VÀO KHUNG NÀY ĐỂ KIỂM TRA MACRO"
-                        };
-                        let verdict_col = if self.mouse_test.macro_cadence_detected
-                            || self.mouse_test.recoil_pull_detected
-                        {
-                            DANGER_FG
-                        } else if self.mouse_test.total_clicks >= 8 {
-                            SAFE_FG
-                        } else {
-                            TEXT_SECONDARY
-                        };
-
-                        ui.painter().text(
-                            egui::pos2(rect.center().x, rect.top() + 34.0),
-                            egui::Align2::CENTER_CENTER,
-                            verdict_txt,
-                            egui::FontId::proportional(13.0),
-                            verdict_col,
-                        );
-
-                        let sd_txt = match self.mouse_test.last_stddev_ms {
-                            Some(sd) => format!("±{:.1} ms", sd),
-                            None => "Cần ≥ 8 click".to_string(),
-                        };
-                        let stats_line = format!(
-                            "CPS hiện tại: {:.0}   •   CPS cao nhất: {:.0}   •   Tổng click: {}   •   Độ lệch nhịp: {}   •   Kéo xuống khi giữ: {:.0} px",
-                            cps,
-                            self.mouse_test.peak_cps,
-                            self.mouse_test.total_clicks,
-                            sd_txt,
-                            self.mouse_test.hold_downward_px
-                        );
-                        ui.painter().text(
-                            egui::pos2(rect.center().x, rect.top() + 74.0),
-                            egui::Align2::CENTER_CENTER,
-                            stats_line,
-                            egui::FontId::proportional(12.5),
-                            TEXT_PRIMARY,
-                        );
-
-                        ui.add_space(6.0);
-                        ui.horizontal(|ui| {
-                            if ui.button("Đặt lại bài test").clicked() {
-                                self.mouse_test.reset();
-                            }
-                            ui.label(
-                                RichText::new("Mẹo: Người thật click có độ lệch tự nhiên (> 10 ms). Auto-Click / Macro phần cứng thường lặp đều tăm tắp (< 4.5 ms) hoặc kéo chuột thẳng xuống khi giữ.")
-                                    .size(11.5)
-                                    .color(TEXT_MUTED),
-                            );
-                        });
-                    },
-                );
-            });
-    }
-
-    // ==================== SCREEN 4: CỬA SỔ ẨN & OVERLAY ====================
-    fn render_windows_page(&mut self, ui: &mut egui::Ui) {
-        w::page_header(
-            ui,
-            "Cửa Sổ Ẩn & Lớp Phủ Đè Màn Hình",
-            "Phát hiện menu hack bị giấu khỏi màn hình, cửa sổ chống quay OBS/Discord hoặc lớp phủ ESP trong suốt.",
-        );
-
-        ui.horizontal_wrapped(|ui| {
-            if w::primary_button(
-                ui,
-                &format!("Kéo tất cả cửa sổ ẩn ra màn hình ({})", self.snapshot.hidden_user_windows),
-                ACCENT_BLUE,
-                true,
-            ) {
-                let n = self.unhide_all_user_windows();
-                self.toast_msg = if n > 0 {
-                    format!("Đã hiện {} cửa sổ ẩn lên màn hình!", n)
-                } else {
-                    "Không tìm thấy cửa sổ ẩn nào cần kéo ra.".to_string()
-                };
-            }
-            if !self.unhidden_windows.is_empty()
-                && ui
-                    .add(
-                        egui::Button::new(format!("Thu gọn lại ({})", self.unhidden_windows.len()))
-                            .min_size(Vec2::new(0.0, 34.0)),
-                    )
-                    .clicked()
-            {
-                let n = self.restore_unhidden_windows();
-                self.toast_msg = format!("Đã thu gọn lại {} cửa sổ.", n);
-            }
-            ui.checkbox(&mut self.hide_windows_system, "Ẩn cửa sổ Windows");
-            ui.checkbox(&mut self.hide_ime_windows, "Ẩn bộ gõ IME");
-            let mut auto_uh = self.config.auto_unhide;
-            if ui.checkbox(&mut auto_uh, "Tự hiện cửa sổ ẩn khi mở app").changed() {
-                self.config.auto_unhide = auto_uh;
-                self.save_and_apply_config();
-            }
-        });
-
-        ui.add_space(10.0);
-
-        let filtered: Vec<WindowInfo> = self
-            .snapshot
-            .windows
-            .iter()
-            .filter(|w| {
-                if self.hide_windows_system && w.is_system_process {
-                    return false;
-                }
-                if self.hide_ime_windows && w.is_system_helper {
-                    return false;
-                }
-                !w.is_visible
-                    || w.is_cloaked
-                    || w.is_offscreen
-                    || w.is_zero_alpha
-                    || w.is_stream_proof
-                    || w.is_suspicious_overlay
-                    || !w.flags.is_empty()
-            })
-            .cloned()
-            .collect();
-
-        if filtered.is_empty() {
-            w::card_frame(ui, |ui| {
-                ui.label(
-                    RichText::new("✓ Sạch! Không thấy cửa sổ ẩn, cửa sổ chống quay màn hình hay lớp phủ ESP nào.")
-                        .color(SAFE_FG)
-                        .size(13.0),
-                );
-            });
-            return;
-        }
-
-        egui::ScrollArea::vertical()
-            .id_salt("windows_page_scroll")
-            .auto_shrink([false; 2])
-            .show(ui, |ui| {
-                for win in &filtered {
-                    let danger = win.is_stream_proof || win.is_suspicious_overlay;
-                    let inner_w = (ui.available_width() - 28.0).max(160.0);
-                    egui::Frame::default()
-                        .fill(BG_CARD)
-                        .stroke(Stroke::new(1.0_f32, if danger { DANGER_RED } else { BORDER_SUBTLE }))
-                        .corner_radius(CornerRadius::same(9))
-                        .inner_margin(Margin::same(12))
-                        .show(ui, |ui| {
-                            ui.set_width(inner_w);
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(
-                                    RichText::new(if win.title.is_empty() { "Cửa sổ không tên" } else { &win.title })
-                                        .strong()
-                                        .size(14.0)
-                                        .color(TEXT_PRIMARY),
-                                );
-                                ui.label(RichText::new(format!("của {}", win.process_name)).color(TEXT_MUTED).size(12.0));
-                                if win.is_stream_proof {
-                                    w::pill_badge(ui, "CHỐNG QUAY MÀN HÌNH", DANGER_RED, Color32::WHITE);
-                                }
-                                if win.is_suspicious_overlay {
-                                    w::pill_badge(ui, "LỚP PHỦ ESP / OVERLAY", Color32::from_rgb(194, 65, 12), Color32::WHITE);
-                                }
-                                if !win.is_visible {
-                                    w::pill_badge(ui, "ĐANG BỊ ẨN", Color32::from_rgb(51, 65, 85), TEXT_PRIMARY);
-                                }
-                                if win.is_offscreen {
-                                    w::pill_badge(ui, "ĐẨY RA NGOÀI MÀN HÌNH", WARN_BG, WARN_FG);
-                                }
-                                if win.is_zero_alpha {
-                                    w::pill_badge(ui, "TÀNG HÌNH (ĐỘ MỜ 0%)", WARN_BG, WARN_FG);
-                                }
-                            });
-                            ui.add_space(4.0);
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new(format!("Kích thước: {} × {} px", win.width, win.height)).size(11.5).color(TEXT_MUTED));
-                                ui.add_space(8.0);
-                                if ui.button("Kéo ra màn hình").clicked() {
-                                    let st = SavedWindowState {
-                                        hwnd: win.hwnd,
-                                        was_visible: win.is_visible,
-                                        was_minimized: win.is_minimized,
-                                        prev_rect: win.rect,
-                                        was_zero_alpha: win.is_zero_alpha,
-                                        prev_alpha: win.alpha,
-                                    };
-                                    if win_api::unhide_window(win.hwnd, &st) {
-                                        self.unhidden_windows.push(st);
-                                        self.toast_msg = format!("Đã kéo cửa sổ của '{}' ra màn hình!", win.process_name);
-                                    }
-                                }
-                                if ui.button("Xem ứng dụng").clicked() {
-                                    self.selected_pid = Some(win.pid);
-                                    self.page = NavPage::Apps;
-                                }
-                            });
-                        });
-                    ui.add_space(6.0);
-                }
-            });
-    }
-
-    // ==================== SCREEN 5: SOI SÂU RAM & DRIVER ====================
-    fn render_deep_system_page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        w::page_header(
-            ui,
-            "Soi Sâu Hệ Thống Trực Tiếp (RAM & Driver)",
-            "Bắt sống phần mềm mở kết nối đọc/ghi RAM vào Game, kiểm tra Driver nhân BYOVD và ứng dụng sửa RAM đang chạy.",
-        );
-
-        ui.horizontal_wrapped(|ui| {
-            if w::primary_button(
-                ui,
-                if self.is_deep_scanning {
-                    "Đang quét sâu..."
-                } else {
-                    "↻ Quét Sâu Hệ Thống Ngay"
-                },
-                ACCENT_BLUE,
-                !self.is_deep_scanning,
-            ) {
-                self.trigger_deep_scan(ctx);
-            }
-            if let Some(ref d) = self.deep_result {
-                ui.label(
-                    RichText::new(format!(
-                        "Quét lúc {} ({} ms) • Đã kiểm tra {} Kernel Driver",
-                        d.scanned_at, d.duration_ms, d.total_drivers_checked
-                    ))
-                    .color(TEXT_MUTED),
-                );
-            }
-        });
-
-        ui.add_space(10.0);
-
-        let Some(deep) = self.deep_result.clone() else {
-            w::card_frame(ui, |ui| {
-                ui.label("Đang kiểm tra kết nối RAM giữa các ứng dụng và danh sách Kernel Driver...");
-            });
-            return;
-        };
-
-        egui::ScrollArea::vertical()
-            .id_salt("deep_sys_scroll")
-            .auto_shrink([false; 2])
-            .show(ui, |ui| {
-                w::titled_card(
-                    ui,
-                    "1. Tình trạng bảo vệ Windows",
-                    Some("Kiểm tra máy có bật Test-Signing hoặc Kernel Debug để nạp driver hack không."),
-                    |ui| {
-                        if deep.system_integrity.notes.is_empty() {
-                            ui.label(RichText::new("✓ An toàn: Test-Signing TẮT, Kernel Debug TẮT.").color(SAFE_FG));
-                        } else {
-                            for note in &deep.system_integrity.notes {
-                                ui.label(RichText::new(format!("⚠ {}", note)).color(DANGER_FG).strong());
-                            }
-                        }
-                    },
-                );
-                ui.add_space(10.0);
-
-                w::titled_card(
-                    ui,
-                    &format!("2. Ứng dụng đang mở kết nối đọc/ghi RAM tiến trình khác ({})", deep.handle_threats.len()),
-                    Some("Phát hiện trực tiếp External Cheat / Cheat Engine đang mở Handle đọc hoặc ghi vào bộ nhớ Game."),
-                    |ui| {
-                        if deep.handle_threats.is_empty() {
-                            ui.label(RichText::new("✓ Sạch: Không có ứng dụng lạ nào đang kết nối vào RAM Game.").color(SAFE_FG));
-                        } else {
-                            for h in &deep.handle_threats {
-                                ui.horizontal_wrapped(|ui| {
-                                    let (bg, fg) = w::severity_badge_colors(h.severity);
-                                    w::pill_badge(ui, w::severity_friendly_vi(h.severity), bg, fg);
-                                    ui.label(RichText::new(&h.detail).color(TEXT_PRIMARY));
-                                });
-                                ui.horizontal(|ui| {
-                                    if !h.source_path.is_empty() && ui.small_button("Mở thư mục").clicked() {
-                                        win_api::open_folder_and_select(&h.source_path);
-                                    }
-                                    if ui.small_button("Đóng app này").clicked() {
-                                        match win_api::terminate_process_by_pid(h.source_pid) {
-                                            Ok(()) => {
-                                                self.toast_msg = format!("Đã đóng {}.", h.source_name);
-                                                self.manual_scan_trigger.store(true, Ordering::Relaxed);
-                                            }
-                                            Err(e) => self.toast_msg = e,
-                                        }
-                                    }
-                                });
-                                ui.separator();
-                            }
-                        }
-                    },
-                );
-                ui.add_space(10.0);
-
-                w::titled_card(
-                    ui,
-                    &format!("3. Driver nhân nghi vấn / BYOVD ({} / {} driver)", deep.suspicious_drivers.len(), deep.total_drivers_checked),
-                    Some("Kiểm tra driver chưa ký số, nạp từ đường dẫn lạ hoặc driver có lỗ hổng thường bị hack kernel lợi dụng."),
-                    |ui| {
-                        if deep.suspicious_drivers.is_empty() {
-                            ui.label(RichText::new("✓ Sạch: Toàn bộ Kernel Driver đang chạy đều hợp lệ.").color(SAFE_FG));
-                        } else {
-                            for d in &deep.suspicious_drivers {
-                                ui.horizontal_wrapped(|ui| {
-                                    w::pill_badge(ui, "DRIVER NGUY HIỂM", DANGER_RED, Color32::WHITE);
-                                    ui.label(RichText::new(&d.name).strong().color(TEXT_PRIMARY));
-                                    ui.label(RichText::new(&d.path).size(11.5).color(TEXT_MUTED));
-                                });
-                                for r in &d.suspicious_reasons {
-                                    ui.label(RichText::new(format!("  • {}", r)).color(DANGER_FG).size(12.0));
-                                }
-                                ui.separator();
-                            }
-                        }
-                    },
-                );
-                ui.add_space(10.0);
-
-                w::titled_card(
-                    ui,
-                    &format!("4. Ứng dụng đang chạy có khả năng sửa RAM / DLL lạ ({})", deep.process_findings.len()),
-                    Some("Phát hiện app chưa ký số chứa hàm sửa bộ nhớ tiến trình khác hoặc DLL lạ nạp vào Game."),
-                    |ui| {
-                        if deep.process_findings.is_empty() {
-                            ui.label(RichText::new("✓ Sạch: Không thấy ứng dụng sửa RAM bất thường hay DLL tiêm lạ.").color(SAFE_FG));
-                        } else {
-                            for pf in &deep.process_findings {
-                                ui.horizontal_wrapped(|ui| {
-                                    let (bg, fg) = w::severity_badge_colors(pf.severity);
-                                    w::pill_badge(ui, &pf.category, bg, fg);
-                                    ui.label(RichText::new(&pf.name).strong().color(TEXT_PRIMARY));
-                                    if !pf.path.is_empty() && ui.small_button("Mở thư mục").clicked() {
-                                        win_api::open_folder_and_select(&pf.path);
-                                    }
-                                });
-                                ui.label(RichText::new(&pf.detail).color(TEXT_SECONDARY).size(12.0));
-                                ui.separator();
-                            }
-                        }
-                    },
-                );
-            });
-    }
-
-    // ==================== SCREEN: ANTI-CHEAT, RISK SCORE & HWID ====================
-    fn render_anticheat_page(&mut self, ui: &mut egui::Ui) {
-        w::page_header(
-            ui,
-            "Lõi Anti-Cheat, Risk Score & Tự Bảo Vệ Chống Vượt Mặt",
-            "Chấm điểm rủi ro 0–100 chuẩn 4 ngưỡng, kiểm tra toàn vẹn mã .text, Anti-Debug (Dr0–Dr3), Dual Watchdog chống treo luồng và định danh phần cứng HWID.",
-        );
-
-        let ac = self.ac_snapshot.clone();
-        let (tier_bg, tier_fg, tier_bar) = match ac.risk_tier {
-            RiskTier::Clean => (SAFE_BG, SAFE_FG, SAFE_GREEN),
-            RiskTier::SilentLog => (WARN_BG, WARN_FG, WARN_AMBER),
-            RiskTier::Challenge => (
-                Color32::from_rgb(74, 33, 12),
-                Color32::from_rgb(253, 186, 116),
-                Color32::from_rgb(249, 115, 22),
-            ),
-            RiskTier::Disconnect => (DANGER_BG, DANGER_FG, DANGER_RED),
-        };
-
-        egui::ScrollArea::vertical()
-            .id_salt("anticheat_page_scroll")
-            .auto_shrink([false; 2])
-            .show(ui, |ui| {
-                // 1. Risk Score 0-100 Engine Card
-                w::titled_card(
-                    ui,
-                    &format!("1. Thang Điểm Rủi Ro Tổng Hợp (Risk Score: {}/100)", ac.risk_score),
-                    Some("0–29: An toàn  •  30–60: Cảnh báo ngầm (tránh báo nhầm)  •  61–89: Nghi vấn cao cần kiểm tra kỹ  •  ≥ 90: Rủi ro nghiêm trọng / Bằng chứng gian lận."),
-                    |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(
-                                RichText::new(format!("{}/100", ac.risk_score))
-                                    .strong()
-                                    .size(28.0)
-                                    .color(tier_bar),
-                            );
-                            w::pill_badge(ui, ac.risk_tier.label_vi(), tier_bg, tier_fg);
-                            ui.label(
-                                RichText::new(format!(
-                                    "Tài nguyên PC Check: CPU {:.2}%  •  RAM {:.1} MB",
-                                    ac.cpu_percent, ac.ram_mb
-                                ))
-                                .size(12.0)
-                                .color(TEXT_SECONDARY),
-                            );
-                        });
-                        ui.add_space(6.0);
-                        draw_risk_gauge_bar(ui, ac.risk_score, tier_bar, (ui.available_width() - 8.0).max(200.0), 10.0);
-                        ui.add_space(8.0);
-
-                        if ac.risk_breakdown.is_empty() {
-                            ui.label(
-                                RichText::new("✓ Sạch 0/100: Chưa ghi nhận dấu hiệu can thiệp bộ nhớ, macro hay vượt mặt Anti-Cheat.")
-                                    .color(SAFE_FG),
-                            );
-                        } else {
-                            for (label, pts) in &ac.risk_breakdown {
-                                ui.horizontal_wrapped(|ui| {
-                                    w::pill_badge(
-                                        ui,
-                                        &format!("+{} điểm", pts),
-                                        if *pts >= 50 { DANGER_BG } else { WARN_BG },
-                                        if *pts >= 50 { DANGER_FG } else { WARN_FG },
-                                    );
-                                    ui.label(RichText::new(label).size(12.5).color(TEXT_PRIMARY));
-                                });
-                            }
-                        }
-                    },
-                );
-
-                ui.add_space(10.0);
-
-                // 2. HWID Fingerprinting & Self-Protection Anti-Bypass
-                w::titled_card(
-                    ui,
-                    "2. Định Danh Phần Cứng (HWID) & Tự Bảo Vệ Anti-Bypass",
-                    Some("Chống lách luật bằng tài khoản mới (SMBIOS Mainboard UUID + Disk Serial → SHA-256) và bảo vệ chính PC Check Pro khỏi bị sửa mã, gắn Debugger hay Suspend luồng."),
-                    |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(RichText::new("HWID SHA-256:").strong().color(TEXT_SECONDARY));
-                            ui.label(
-                                RichText::new(&ac.hwid.composite_hwid)
-                                    .monospace()
-                                    .size(12.0)
-                                    .color(INFO_FG),
-                            );
-                            if ui.small_button("Sao chép HWID").clicked() {
-                                let _ = win_api::clipboard_set_text(&ac.hwid.composite_hwid);
-                                self.toast_msg = "Đã sao chép HWID SHA-256 vào Clipboard!".to_string();
-                            }
-                        });
-                        ui.label(
-                            RichText::new(format!(
-                                "Thành phần băm: Mainboard `{}`  •  Disk `{}`  •  Machine `{}`",
-                                ac.hwid.mainboard_hash, ac.hwid.disk_hash, ac.hwid.machine_hash
-                            ))
-                            .size(11.5)
-                            .color(TEXT_MUTED),
-                        );
-                        ui.add_space(8.0);
-                        ui.separator();
-                        ui.add_space(6.0);
-
-                        let checks: [(&str, bool, String); 5] = [
-                            (
-                                "Toàn vẹn vùng mã .text (CRC32 + SHA-256)",
-                                ac.integrity.text_intact,
-                                format!(
-                                    "{} KB • CRC32 {:08x} • SHA256 {}...",
-                                    ac.integrity.text_size / 1024,
-                                    ac.integrity.text_crc32,
-                                    ac.integrity.text_sha256_short
-                                ),
-                            ),
-                            (
-                                "Kiểm tra Inline Hook (LoadLibraryA/W, LdrLoadDll)",
-                                ac.integrity.loader_apis_clean,
-                                if ac.integrity.loader_apis_clean {
-                                    "Prologue sạch, không bị chèn JMP hook".to_string()
-                                } else {
-                                    "CẢNH BÁO: Phát hiện mã nhảy JMP hook!".to_string()
-                                },
-                            ),
-                            (
-                                "Anti-Debugging (IsDebuggerPresent & Dr0–Dr3)",
-                                !ac.integrity.debugger_detected && !ac.integrity.hw_breakpoint_detected,
-                                if !ac.integrity.debugger_detected && !ac.integrity.hw_breakpoint_detected {
-                                    "Không có Debugger hay Hardware Breakpoint".to_string()
-                                } else {
-                                    "CẢNH BÁO: Phát hiện Debugger hoặc Dr0–Dr3 hoạt động!".to_string()
-                                },
-                            ),
-                            (
-                                "Dual Watchdog Thread (Chống Suspend / Freeze)",
-                                ac.integrity.watchdog_healthy,
-                                if ac.integrity.watchdog_healthy {
-                                    "Watchdog A ↔ Watchdog B & Monitor hoạt động bình thường".to_string()
-                                } else {
-                                    "CẢNH BÁO: Có luồng bị đóng băng bằng tool ngoài!".to_string()
-                                },
-                            ),
-                            (
-                                "Giám sát nạp DLL trực tiếp (LdrRegisterDllNotification)",
-                                ac.integrity.unsigned_injected_dlls.is_empty(),
-                                if ac.integrity.unsigned_injected_dlls.is_empty() {
-                                    "Không phát hiện DLL không chữ ký nạp vào PC Check Pro".to_string()
-                                } else {
-                                    format!("DLL lạ: {}", ac.integrity.unsigned_injected_dlls.join(", "))
-                                },
-                            ),
-                        ];
-
-                        for (name, ok, detail) in checks {
-                            ui.horizontal_wrapped(|ui| {
-                                if ok {
-                                    w::pill_badge(ui, "AN TOÀN", SAFE_BG, SAFE_FG);
-                                } else {
-                                    w::pill_badge(ui, "CẢNH BÁO", DANGER_RED, Color32::WHITE);
-                                }
-                                ui.label(RichText::new(name).strong().size(12.5).color(TEXT_PRIMARY));
-                                ui.label(RichText::new(format!("— {}", detail)).size(12.0).color(TEXT_SECONDARY));
-                            });
-                        }
-                    },
-                );
-
-                ui.add_space(10.0);
-
-                // 3. Recent Anti-Cheat Violations Log
-                w::titled_card(
-                    ui,
-                    &format!("3. Nhật Ký Vi Phạm Anti-Cheat Gần Nhất ({})", ac.recent_violations.len()),
-                    Some("Tự động ghi nhận khi phát hiện app rủi ro cao, macro spam, sửa mã .text, Debugger hay treo Watchdog (gửi kèm về Discord nếu đã cài Webhook)."),
-                    |ui| {
-                        if ac.recent_violations.is_empty() {
-                            ui.label(RichText::new("✓ Chưa có sự kiện vi phạm nào.").color(SAFE_FG));
-                        } else {
-                            for v in ac.recent_violations.iter().take(15) {
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.label(RichText::new(&v.timestamp).monospace().size(11.5).color(TEXT_MUTED));
-                                    w::pill_badge(
-                                        ui,
-                                        &format!("{} (+{})", v.category, v.score_delta),
-                                        if v.score_delta >= 50 { DANGER_BG } else { WARN_BG },
-                                        if v.score_delta >= 50 { DANGER_FG } else { WARN_FG },
-                                    );
-                                    ui.label(RichText::new(&v.detail).size(12.0).color(TEXT_PRIMARY));
-                                });
-                            }
-                        }
-                    },
-                );
-            });
-    }
-
-    // ==================== SCREEN 6: DISCORD WEBHOOK ====================
+    // ==================== SCREEN 3: DISCORD WEBHOOK ====================
     fn render_webhook_page(&mut self, ui: &mut egui::Ui) {
         w::page_header(
             ui,
-            "Kết Nối Discord Webhook",
-            "Nhận thông báo tức thì về phòng Discord khi máy mở thêm app mới, đổi tên giả dạng, phát hiện hack hoặc tắt PC Check.",
+            "Discord Webhook Giải Đấu",
+            "Khóa báo cáo tự động toàn bộ & chốt Bằng Chứng Phiên mỗi 3 phút.",
         );
 
         let st = self.webhook.get_status();
@@ -3599,11 +3403,11 @@ impl PcCheckApp {
 
                 w::titled_card(
                     ui,
-                    "Bước 1 — Dán link Discord Webhook",
-                    Some("Vào Discord → Cài đặt kênh → Tích hợp (Integrations) → Webhooks → Sao chép URL rồi dán vào đây."),
+                    "1. Link Discord Webhook (Bắt buộc)",
+                    None,
                     |ui| {
                         ui.horizontal(|ui| {
-                            let input_w = (ui.available_width() - 210.0).max(200.0);
+                            let input_w = (ui.available_width() - 150.0).max(200.0);
                             let resp = ui.add(
                                 egui::TextEdit::singleline(&mut self.config.webhook_url)
                                     .password(self.webhook_url_mask)
@@ -3612,33 +3416,38 @@ impl PcCheckApp {
                             );
                             if resp.changed() {
                                 self.webhook_dirty = true;
-                                self.webhook
-                                    .send(WebhookCommand::UpdateConfig(self.config.clone()));
                             }
                             if ui.button(if self.webhook_url_mask { "Hiện" } else { "Ẩn" }).clicked() {
                                 self.webhook_url_mask = !self.webhook_url_mask;
                             }
                             if ui.button("Dán").clicked() {
                                 if let Some(txt) = win_api::clipboard_get_text() {
-                                    self.config.webhook_url = txt.trim().to_string();
-                                    self.save_and_apply_config();
-                                    self.webhook.send(WebhookCommand::CheckNow);
+                                    let t = txt.trim().to_string();
+                                    if crate::webhook::is_valid_webhook_format(&t) {
+                                        self.config.webhook_url = t;
+                                        self.save_and_apply_config();
+                                        self.webhook.send(WebhookCommand::CheckNow);
+                                    } else {
+                                        self.toast_msg = "Link trong Clipboard không đúng định dạng Discord Webhook!".to_string();
+                                    }
                                 }
-                            }
-                            if !self.config.webhook_url.is_empty() && ui.button("Xóa").clicked() {
-                                self.config.webhook_url.clear();
-                                self.save_and_apply_config();
                             }
                         });
 
                         ui.add_space(8.0);
                         ui.horizontal_wrapped(|ui| {
                             if w::primary_button(ui, "Lưu & Kiểm tra ngay", SAFE_GREEN, true) {
-                                self.save_and_apply_config();
-                                self.webhook.send(WebhookCommand::CheckNow);
+                                if !crate::webhook::is_valid_webhook_format(&self.config.webhook_url) {
+                                    self.toast_msg = "Không thể xóa hoặc lưu link Webhook không hợp lệ trong giải đấu!".to_string();
+                                } else if self.config.player_tag.trim().chars().count() < 2 {
+                                    self.toast_msg = "Tên người chơi không được để trống!".to_string();
+                                } else {
+                                    self.save_and_apply_config();
+                                    self.webhook.send(WebhookCommand::CheckNow);
+                                }
                             }
-                            if w::primary_button(ui, "Gửi tin nhắn thử về Discord", ACCENT_BLUE, true) {
-                                if self.webhook_dirty {
+                            if w::primary_button(ui, "Gửi tin nhắn thử", ACCENT_BLUE, true) {
+                                if self.webhook_dirty && crate::webhook::is_valid_webhook_format(&self.config.webhook_url) {
                                     self.save_and_apply_config();
                                 }
                                 self.webhook.send(WebhookCommand::SendTest);
@@ -3652,38 +3461,44 @@ impl PcCheckApp {
 
                 w::titled_card(
                     ui,
-                    "Bước 2 — Tên nhận diện & Tần suất kiểm tra",
-                    Some("Giúp trọng tài biết máy nào gửi thông báo khi nhiều người chơi dùng chung kênh Discord."),
+                    "2. Tên Người Chơi (Bắt buộc) & Chu Kỳ",
+                    None,
                     |ui| {
                         ui.horizontal(|ui| {
-                            ui.label("Tên người chơi / Phòng:");
+                            ui.label("Tên người chơi / In-game:");
                             if ui
                                 .add(
                                     egui::TextEdit::singleline(&mut self.config.player_tag)
-                                        .hint_text("VD: NguyenVanA - Phòng 1 (tùy chọn)")
-                                        .desired_width(280.0),
+                                        .hint_text("Bắt buộc (tối thiểu 2 ký tự)")
+                                        .desired_width(260.0),
                                 )
                                 .changed()
                             {
                                 self.webhook_dirty = true;
                             }
                             if self.webhook_dirty && ui.button("Lưu").clicked() {
-                                self.save_and_apply_config();
+                                if self.config.player_tag.trim().chars().count() < 2 {
+                                    self.toast_msg = "Tên người chơi phải có ít nhất 2 ký tự!".to_string();
+                                } else if !crate::webhook::is_valid_webhook_format(&self.config.webhook_url) {
+                                    self.toast_msg = "Link Discord Webhook không hợp lệ!".to_string();
+                                } else {
+                                    self.save_and_apply_config();
+                                }
                             }
                         });
                         ui.add_space(6.0);
                         ui.horizontal_wrapped(|ui| {
-                            ui.label("Kiểm tra Webhook còn sống mỗi:");
+                            ui.label("Kiểm tra Webhook mỗi:");
                             let mut secs = self.config.webhook_check_interval_secs;
-                            if ui.add(egui::Slider::new(&mut secs, 5..=120).suffix(" giây")).changed() {
+                            if ui.add(egui::Slider::new(&mut secs, 5..=60).suffix(" giây")).changed() {
                                 self.config.webhook_check_interval_secs = secs;
                                 self.save_and_apply_config();
                             }
                             ui.add_space(16.0);
-                            ui.label("Phát hiện app mới mỗi:");
-                            let mut scan_s = self.config.scan_interval_secs;
-                            if ui.add(egui::Slider::new(&mut scan_s, 2..=15).suffix(" giây")).changed() {
-                                self.config.scan_interval_secs = scan_s;
+                            ui.label("Chốt Phiên tự động mỗi:");
+                            let mut hb_m = self.config.session_heartbeat_mins;
+                            if ui.add(egui::Slider::new(&mut hb_m, 1..=15).suffix(" phút")).changed() {
+                                self.config.session_heartbeat_mins = hb_m;
                                 self.save_and_apply_config();
                             }
                         });
@@ -3694,64 +3509,21 @@ impl PcCheckApp {
 
                 w::titled_card(
                     ui,
-                    "Bước 3 — Chọn thông báo muốn gửi về Discord",
-                    Some("Gạt công tắc để bật hoặc tắt từng loại cảnh báo."),
+                    "3. Báo Cáo Tự Động (Khóa Chống Tắt)",
+                    None,
                     |ui| {
-                        let mut changed = false;
-                        changed |= w::toggle_row(
-                            ui,
-                            &mut self.config.webhook_enabled,
-                            "Bật gửi thông báo tự động về Discord",
-                            Some("Công tắc tổng: tắt đi nếu tạm thời không muốn gửi tin nhắn."),
-                        );
-                        ui.add_space(6.0);
-                        ui.separator();
-                        ui.add_space(6.0);
-
-                        changed |= w::toggle_row(
-                            ui,
-                            &mut self.config.notify_all_new_apps,
-                            "Báo ngay khi mở thêm ứng dụng mới",
-                            Some("Gửi tên app, tên gốc PE (nếu đổi tên), nhà phát hành và dấu hiệu sửa RAM ngay khi bật thêm app."),
-                        );
-                        ui.add_space(5.0);
-                        changed |= w::toggle_row(
-                            ui,
-                            &mut self.config.notify_suspicious_new_apps_only,
-                            "Chỉ báo app mới khi chưa ký số / bị đổi tên / có dấu hiệu nghi vấn",
-                            Some("Giúp kênh Discord gọn gàng hơn, tránh báo các app quen thuộc đã ký số."),
-                        );
-                        ui.add_space(5.0);
-                        changed |= w::toggle_row(
-                            ui,
-                            &mut self.config.notify_app_closed,
-                            "Báo khi đóng ứng dụng đang chạy",
-                            Some("Phát hiện trường hợp người chơi tắt nhanh phần mềm khi bị kiểm tra."),
-                        );
-                        ui.add_space(5.0);
-                        changed |= w::toggle_row(
-                            ui,
-                            &mut self.config.notify_high_risk_threats,
-                            "Cảnh báo khẩn khi phát hiện mối đe dọa cao",
-                            Some("Báo đỏ ngay nếu thấy đổi tên giả dạng, Chống quay màn hình, Overlay ESP, File tự xóa hoặc Sửa RAM."),
-                        );
-                        ui.add_space(5.0);
-                        changed |= w::toggle_row(
-                            ui,
-                            &mut self.config.notify_deep_scan_findings,
-                            "Gửi tự động kết quả Quét Sâu (Handle vào Game / Driver lạ)",
-                            None,
-                        );
-                        ui.add_space(5.0);
-                        changed |= w::toggle_row(
-                            ui,
-                            &mut self.config.notify_session_events,
-                            "Báo khi MỞ hoặc TẮT phần mềm PC Check Pro",
-                            Some("Đảm bảo người chơi không thể âm thầm tắt PC Check giữa trận đấu."),
-                        );
-
-                        if changed {
-                            self.save_and_apply_config();
+                        let locked_items = [
+                            "Mở / đóng ứng dụng & cảnh báo app đổi tên, sửa RAM, tiêm DLL, ESP",
+                            "Macro phím thông minh, tổ hợp Combo, SendInput & phần mềm/driver chuột",
+                            "Roblox Guard chặn tiêm DLL/Lua, Handle RAM, Driver/BYOVD, DMA, BAM/PCA & 7045",
+                            "Mở / tắt PC Check Pro, chống chỉnh giờ & chốt Bằng Chứng Phiên + Build SHA-256",
+                        ];
+                        for item in locked_items {
+                            ui.horizontal_wrapped(|ui| {
+                                w::pill_badge(ui, "LUÔN BẬT", SAFE_BG, SAFE_FG);
+                                ui.label(RichText::new(item).size(12.5).color(TEXT_PRIMARY));
+                            });
+                            ui.add_space(2.0);
                         }
                     },
                 );
@@ -3759,18 +3531,11 @@ impl PcCheckApp {
                 ui.add_space(10.0);
 
                 w::card_frame(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(format!("Nhật ký gửi & kiểm tra Webhook ({})", logs.len()))
-                                .strong()
-                                .size(13.5),
-                        );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if !logs.is_empty() && ui.small_button("Xóa nhật ký").clicked() {
-                                self.webhook.clear_logs();
-                            }
-                        });
-                    });
+                    ui.label(
+                        RichText::new(format!("Nhật ký gửi & kiểm tra Webhook ({})", logs.len()))
+                            .strong()
+                            .size(13.5),
+                    );
                     ui.separator();
                     if logs.is_empty() {
                         ui.label(RichText::new("Chưa có lịch sử hoạt động.").color(TEXT_MUTED));
@@ -3797,6 +3562,17 @@ fn render_identity_grid(ui: &mut egui::Ui, proc: &ProcessInfo) {
             ui.label(RichText::new("Tên đang chạy:").color(TEXT_MUTED));
             ui.label(RichText::new(&proc.name).strong().color(TEXT_PRIMARY));
             ui.end_row();
+
+            if !proc.command_line.is_empty() {
+                ui.label(RichText::new("Dòng lệnh (Kernel):").color(TEXT_MUTED));
+                let shown_cmd: String = if proc.command_line.chars().count() > 140 {
+                    format!("{}...", proc.command_line.chars().take(140).collect::<String>())
+                } else {
+                    proc.command_line.clone()
+                };
+                ui.label(RichText::new(shown_cmd).monospace().size(11.0).color(INFO_FG));
+                ui.end_row();
+            }
 
             if let Some(ref id) = proc.pe_identity {
                 ui.label(RichText::new("Tên gốc trong PE:").color(TEXT_MUTED));
@@ -4034,9 +3810,13 @@ fn live_monitor_loop(
     while !shutdown.load(Ordering::Relaxed) {
         let now_ms = ac_pulse_start.elapsed().as_millis() as u64;
         ac_pulse_tick.store(now_ms.max(1), Ordering::Relaxed);
-        // Forward background Raw Input macro spam alerts to Discord immediately even when app is minimized!
+        // Forward background Raw Input macro spam alerts & Roblox Guard blocks to Discord immediately even when minimized!
         for macro_alert in macro_detector::drain_global_webhook_alerts() {
             let _ = wh_tx.try_send(WebhookCommand::NotifyMacroSpam(macro_alert));
+            ctx.request_repaint();
+        }
+        for rblx_ev in roblox_guard::drain_roblox_guard_webhook_events() {
+            let _ = wh_tx.try_send(WebhookCommand::NotifyRobloxGuardBlock(rblx_ev));
             ctx.request_repaint();
         }
         let (auto_scan, game_mode, base_interval) = ctrl

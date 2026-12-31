@@ -1000,7 +1000,8 @@ fn check_rename_mismatch(running_name: &str, id: &mut PeIdentity) {
         return;
     }
 
-    // Known benign Windows / browser / launcher aliases (avoid false rename alerts!)
+    // Known benign Windows / browser / launcher / vendor-prefixed updater aliases
+    // (e.g. FoxitReaderUpdateService.exe with OriginalFilename=UpdateService.exe, Electron apps, stubs)
     let benign_pair = matches!(
         (run_stem, orig_stem),
         ("runtimebroker", "runtimebroker")
@@ -1013,9 +1014,14 @@ fn check_rename_mismatch(running_name: &str, id: &mut PeIdentity) {
             | ("explorer", "explorer")
             | ("taskmgr", "taskmgr")
     ) || orig_stem == "electron"
+        || orig_stem == "nw"
+        || orig_stem == "cefclient"
+        || orig_stem == "crashpad_handler"
         || orig_stem.contains("stub")
         || run_stem.starts_with(orig_stem)
-        || orig_stem.starts_with(run_stem);
+        || run_stem.ends_with(orig_stem)
+        || orig_stem.starts_with(run_stem)
+        || orig_stem.ends_with(run_stem);
 
     if !benign_pair {
         id.is_renamed = true;

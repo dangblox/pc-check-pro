@@ -3,6 +3,7 @@ use crate::models::{
     ProcessInfo, Severity, SignatureStatus,
 };
 use crate::pe_analyzer::fnv1a_lower;
+use crate::scanner::is_verified_legit_vietnamese_ime;
 use chrono::Local;
 use std::collections::HashSet;
 use std::ffi::c_void;
@@ -196,26 +197,33 @@ const MOUSE_APP_SIGNATURES: &[MouseAppSignature] = &[
         severity: Severity::High,
     },
     MouseAppSignature {
-        pattern: "oscar",
+        pattern: "oscar editor",
         brand_or_tool: "A4Tech Oscar Editor",
         category: "Phần mềm Chuột (Có Macro)",
         risk_note: "Trình soạn thảo script Macro chuột A4Tech!",
         severity: Severity::High,
     },
-    // --- MEDIUM/HIGH: Major Gaming Mouse Brand Suites (Lua Script / Macro capable!) ---
+    MouseAppSignature {
+        pattern: "oscarmouse",
+        brand_or_tool: "A4Tech Oscar Mouse",
+        category: "Phần mềm Chuột (Có Macro)",
+        risk_note: "Trình soạn thảo script Macro chuột A4Tech!",
+        severity: Severity::High,
+    },
+    // --- MEDIUM: Major Gaming Mouse Brand Suites (Lua Script / Macro capable — referee note, not auto-cheat!) ---
     MouseAppSignature {
         pattern: "lghub",
         brand_or_tool: "Logitech G HUB",
         category: "Phần mềm Chuột Hãng",
-        risk_note: "Có tính năng chạy Lua Script (No-Recoil / Rapid-Fire) & gán Macro — cần kiểm tra tab Scripting!",
-        severity: Severity::High,
+        risk_note: "Phần mềm chuột Logitech (có hỗ trợ Lua Script / Macro — trọng tài kiểm tra tab Scripting nếu cần).",
+        severity: Severity::Medium,
     },
     MouseAppSignature {
         pattern: "lcore.exe",
         brand_or_tool: "Logitech Gaming Software (LGS)",
         category: "Phần mềm Chuột Hãng",
-        risk_note: "Hỗ trợ chạy Lua Script No-Recoil & Macro nút chuột!",
-        severity: Severity::High,
+        risk_note: "Phần mềm chuột Logitech (có hỗ trợ Lua Script / Macro).",
+        severity: Severity::Medium,
     },
     MouseAppSignature {
         pattern: "onboardmemorymanager",
@@ -235,15 +243,15 @@ const MOUSE_APP_SIGNATURES: &[MouseAppSignature] = &[
         pattern: "razer synapse",
         brand_or_tool: "Razer Synapse",
         category: "Phần mềm Chuột Hãng",
-        risk_note: "Có module Razer Macro & Turbo Click (bấm giữ xả liên tục) — cần kiểm tra tab Macro!",
-        severity: Severity::High,
+        risk_note: "Phần mềm chuột Razer (có module Macro / Turbo Click — trọng tài kiểm tra tab Macro nếu cần).",
+        severity: Severity::Medium,
     },
     MouseAppSignature {
         pattern: "rzsynapse",
         brand_or_tool: "Razer Synapse",
         category: "Phần mềm Chuột Hãng",
-        risk_note: "Có module Razer Macro & Turbo Click!",
-        severity: Severity::High,
+        risk_note: "Phần mềm chuột Razer (có module Macro / Turbo Click).",
+        severity: Severity::Medium,
     },
     MouseAppSignature {
         pattern: "razerappengine",
@@ -537,13 +545,18 @@ fn scan_running_mouse_apps(processes: &[ProcessInfo]) -> Vec<MouseAppFinding> {
         }
 
         // Also catch ANY UNSIGNED unknown/custom app whose PE imports mouse/keyboard injection APIs!
+        // Skip verified genuine Vietnamese IMEs (EVKey / UniKey / OpenKey / GoTiengViet) that have NO cheat PE traits.
         let is_unsigned = matches!(
             p.signature,
             SignatureStatus::Unsigned | SignatureStatus::InvalidSignature
         );
-        if is_unsigned {
+        let is_legit_ime =
+            is_verified_legit_vietnamese_ime(&p.name, p.pe_identity.as_ref(), p.pe_analysis.as_ref());
+        if is_unsigned && !is_legit_ime {
             if let Some(ref pe) = p.pe_analysis {
-                if pe.capabilities.contains(&PeCapability::InputHookMacro) {
+                if pe.capabilities.contains(&PeCapability::InputHookMacro)
+                    || pe.capabilities.contains(&PeCapability::ColorbotScreenCapture)
+                {
                     let dedup_key = format!("custom_macro|{}", p.path.to_lowercase());
                     if seen_keys.insert(dedup_key) {
                         findings.push(MouseAppFinding {

@@ -1,9 +1,6 @@
 name: Build & Release PC Check Pro
 
 on:
-  push:
-    tags:
-      - "v*"
   workflow_dispatch:
 
 permissions:

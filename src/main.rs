@@ -3,11 +3,13 @@
 mod anticheat_guard;
 mod config;
 mod deep_scanner;
+mod kernel_hw_audit;
 mod macro_detector;
 mod models;
 mod mouse_monitor;
 mod pe_analyzer;
 mod pe_assets;
+mod roblox_guard;
 mod scanner;
 mod ui;
 mod ui_widgets;
@@ -104,6 +106,14 @@ fn main() {
         return;
     }
 
+    if args.iter().any(|a| a == "--test-detection-accuracy") {
+        let report = scanner::run_detection_accuracy_self_test();
+        if let Ok(json) = serde_json::to_string_pretty(&report) {
+            let _ = fs::write("pc_check_accuracy_result.json", json);
+        }
+        return;
+    }
+
     if let Some(pos) = args.iter().position(|a| a == "--check-webhook") {
         if let Some(url) = args.get(pos + 1) {
             let st = webhook::check_webhook_once(url);
@@ -122,9 +132,19 @@ fn main() {
         }
     }
 
+    // Single-Instance Guard: prevents accidentally opening 2 copies (which would scan & flag each other!)
+    let _single_instance_guard = if skip_uac {
+        Some(0)
+    } else {
+        match win_api::acquire_single_instance_guard() {
+            Some(h) => Some(h),
+            None => return,
+        }
+    };
+
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("PC Check Pro v2.4 — Anti-Cheat, Soi Sâu App, Macro Phím/Chuột & Discord")
+            .with_title("PC Check Pro v2.6 — Tournament Edition")
             .with_inner_size([1220.0, 730.0])
             .with_min_inner_size([940.0, 600.0]),
         vsync: true,

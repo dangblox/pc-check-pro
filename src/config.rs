@@ -57,8 +57,20 @@ pub fn save_config(cfg: &AppConfig) -> Result<(), String> {
 fn sanitize_config(cfg: &mut AppConfig) {
     cfg.webhook_url = cfg.webhook_url.trim().to_string();
     cfg.player_tag = cfg.player_tag.trim().to_string();
+    cfg.match_code = cfg.match_code.trim().to_string();
     cfg.webhook_check_interval_secs = cfg.webhook_check_interval_secs.clamp(5, 300);
     cfg.scan_interval_secs = cfg.scan_interval_secs.clamp(2, 30);
+    cfg.session_heartbeat_mins = cfg.session_heartbeat_mins.clamp(1, 15);
+    // Security lock: ALWAYS force full automatic monitoring & Discord reporting ON!
+    // Prevents a checked player from disabling alerts via UI or editing config.json!
+    cfg.auto_scan = true;
+    cfg.webhook_enabled = true;
+    cfg.notify_all_new_apps = true;
+    cfg.notify_suspicious_new_apps_only = false;
+    cfg.notify_app_closed = true;
+    cfg.notify_high_risk_threats = true;
+    cfg.notify_deep_scan_findings = true;
+    cfg.notify_session_events = true;
     if cfg.discord_invite_url.trim().is_empty() {
         cfg.discord_invite_url = String::from("https://discord.com/invite/TvGdRvbGvY");
     }

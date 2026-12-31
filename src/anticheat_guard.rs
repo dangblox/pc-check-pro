@@ -1,7 +1,10 @@
+use crate::kernel_hw_audit;
 use crate::models::{
     AntiCheatSnapshot, AntiCheatViolation, DeepScanResult, HwidInfo, MacroMonitorSnapshot,
-    MouseAuditReport, RiskTier, ScanSnapshot, Severity, SignatureStatus,
+    MouseAuditReport, RiskTier, RobloxGuardSnapshot, ScanSnapshot, SessionProofInfo, Severity,
+    SignatureStatus,
 };
+use crate::roblox_guard;
 use crate::win_api::{
     get_computer_and_user, set_thread_low_priority, to_wide_null, verify_signature_cached,
 };
@@ -12,10 +15,13 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{FILETIME, HMODULE};
-use windows::Win32::Storage::FileSystem::GetVolumeInformationW;
+use windows::Win32::Storage::FileSystem::{
+    CreateFileW, GetVolumeInformationW, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_READ, FILE_SHARE_READ,
+    OPEN_EXISTING,
+};
 use windows::Win32::System::Diagnostics::Debug::{
     CheckRemoteDebuggerPresent, GetThreadContext, IsDebuggerPresent, CONTEXT,
     CONTEXT_DEBUG_REGISTERS_AMD64,
@@ -26,6 +32,114 @@ use windows::Win32::System::SystemInformation::{
     GetSystemFirmwareTable, GetSystemInfo, FIRMWARE_TABLE_PROVIDER, SYSTEM_INFO,
 };
 use windows::Win32::System::Threading::{GetCurrentProcess, GetCurrentThread, GetProcessTimes};
+
+// Standard Win32 Security APIs for Process DACL Self-Hardening (zero extra crates, zero AV risk!)
+#[link(name = "advapi32")]
+extern "system" {
+    fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        string_sd: *const u16,
+        string_sd_revision: u32,
+        security_descriptor: *mut *mut c_void,
+        security_descriptor_size: *mut u32,
+    ) -> i32;
+    fn GetSecurityDescriptorDacl(
+        p_security_descriptor: *mut c_void,
+        lpb_dacl_present: *mut i32,
+        p_dacl: *mut *mut c_void,
+        lpb_dacl_defaulted: *mut i32,
+    ) -> i32;
+    fn SetSecurityInfo(
+        handle: *mut c_void,
+        object_type: u32,
+        security_info: u32,
+        psid_owner: *mut c_void,
+        psid_group: *mut c_void,
+        pdacl: *mut c_void,
+        psacl: *mut c_void,
+    ) -> u32;
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn LocalFree(hmem: *mut c_void) -> *mut c_void;
+}
+
+static SELF_EXE_LOCK_HANDLE: OnceLock<usize> = OnceLock::new();
+
+/// Locks our own running executable with FILE_SHARE_READ only (omitting FILE_SHARE_DELETE & FILE_SHARE_WRITE)
+/// so nobody can delete, rename, or overwrite PC-Check-Pro.exe while it is running.
+/// Released automatically by Windows when PC Check Pro exits normally.
+pub fn acquire_self_exe_delete_lock() -> bool {
+    if SELF_EXE_LOCK_HANDLE.get().is_some() {
+        return true;
+    }
+    let Ok(exe_path) = std::env::current_exe() else {
+        return false;
+    };
+    let wide = to_wide_null(&exe_path.to_string_lossy());
+    unsafe {
+        if let Ok(h) = CreateFileW(
+            PCWSTR(wide.as_ptr()),
+            FILE_GENERIC_READ.0,
+            FILE_SHARE_READ,
+            None,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            None,
+        ) {
+            if !h.is_invalid() {
+                let _ = SELF_EXE_LOCK_HANDLE.set(h.0 as usize);
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Hardens the current PC Check Pro process DACL using a protected Allow-only SDDL:
+///  - SYSTEM (SY): Full control (keeps Windows DWM/CSRSS/Defender 100% happy)
+///  - Administrators (BA): Query + Synchronize only (blocks casual taskkill / suspend / inject without SeDebug)
+///  - Everyone (WD): QueryLimited + Synchronize only (blocks all non-admin terminate / suspend / VM_WRITE)
+pub fn harden_current_process_dacl() -> bool {
+    const SDDL_REVISION_1: u32 = 1;
+    const SE_KERNEL_OBJECT: u32 = 6;
+    const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
+    const PROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x8000_0000;
+
+    let sddl = to_wide_null("D:P(A;;GA;;;SY)(A;;0x00101400;;;BA)(A;;0x00101000;;;WD)");
+    unsafe {
+        let mut sd: *mut c_void = std::ptr::null_mut();
+        let ok = ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            SDDL_REVISION_1,
+            &mut sd,
+            std::ptr::null_mut(),
+        );
+        if ok == 0 || sd.is_null() {
+            return false;
+        }
+        let mut dacl_present: i32 = 0;
+        let mut dacl_defaulted: i32 = 0;
+        let mut p_dacl: *mut c_void = std::ptr::null_mut();
+        let got = GetSecurityDescriptorDacl(sd, &mut dacl_present, &mut p_dacl, &mut dacl_defaulted);
+        let applied = if got != 0 && dacl_present != 0 && !p_dacl.is_null() {
+            let status = SetSecurityInfo(
+                GetCurrentProcess().0,
+                SE_KERNEL_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                p_dacl,
+                std::ptr::null_mut(),
+            );
+            status == 0
+        } else {
+            false
+        };
+        let _ = LocalFree(sd);
+        applied
+    }
+}
 
 // ======================================================================================
 // 1. PURE-RUST IEEE CRC32 & FIPS-180-4 SHA-256 (zero extra crates!)
@@ -478,6 +592,17 @@ struct GuardShared {
     seen_dlls: HashSet<String>,
 }
 
+fn compute_self_exe_sha256_short() -> String {
+    let Ok(path) = std::env::current_exe() else {
+        return "UNAVAILABLE".to_string();
+    };
+    let Ok(bytes) = std::fs::read(&path) else {
+        return "UNAVAILABLE".to_string();
+    };
+    let hex = to_hex(&sha256(&bytes)).to_uppercase();
+    hex.chars().take(16).collect()
+}
+
 pub struct AntiCheatGuardHandle {
     shared: Arc<Mutex<GuardShared>>,
     shutdown: Arc<AtomicBool>,
@@ -488,11 +613,42 @@ pub struct AntiCheatGuardHandle {
 impl AntiCheatGuardHandle {
     pub fn start() -> Self {
         register_ldr_notification_once();
+        let skip_dacl_for_test = std::env::args().any(|a| a == "--no-uac");
+        let exe_delete_locked = acquire_self_exe_delete_lock();
+        let dacl_hardened = if skip_dacl_for_test {
+            false
+        } else {
+            harden_current_process_dacl()
+        };
         let hwid = collect_hwid();
         let start_instant = Instant::now();
         let baseline = capture_self_text_baseline();
+        let exe_sha256_short = compute_self_exe_sha256_short();
 
         let mut init_snap = AntiCheatSnapshot::default();
+        let sess_seed = format!(
+            "{}|{}|{}",
+            hwid.composite_hwid,
+            std::process::id(),
+            Local::now().timestamp_nanos_opt().unwrap_or(0)
+        );
+        let sess_hex = to_hex(&sha256(sess_seed.as_bytes())).to_uppercase();
+        let session_id = format!("PC-{}-{}", &sess_hex[..4], &sess_hex[4..8]);
+        let started_at = Local::now().format("%H:%M:%S %d/%m/%Y").to_string();
+        init_snap.session = SessionProofInfo {
+            session_id,
+            match_code: String::new(),
+            started_at,
+            uptime_secs: 0,
+            uptime_formatted: "00:00:00".to_string(),
+            peak_risk_score: 0,
+            watchdog_interruptions: 0,
+            apps_opened_count: 0,
+            apps_closed_count: 0,
+            proof_code: String::new(),
+            last_heartbeat_sent_at: "Chưa gửi".to_string(),
+            total_heartbeats_sent: 0,
+        };
         init_snap.hwid = hwid;
         if let Some(ref b) = baseline {
             init_snap.integrity.text_size = b.len;
@@ -502,6 +658,10 @@ impl AntiCheatGuardHandle {
         }
         init_snap.integrity.loader_apis_clean = check_loader_apis_clean();
         init_snap.integrity.watchdog_healthy = true;
+        init_snap.integrity.dacl_hardened = dacl_hardened;
+        init_snap.integrity.exe_delete_locked = exe_delete_locked;
+        init_snap.integrity.exe_sha256_short = exe_sha256_short;
+        init_snap.integrity.clock_tamper_detected = false;
 
         let shared = Arc::new(Mutex::new(GuardShared {
             snapshot: init_snap,
@@ -535,6 +695,7 @@ impl AntiCheatGuardHandle {
                         if let Ok(mut guard) = sh.lock() {
                             guard.snapshot.integrity.watchdog_healthy = !b_stalled && !m_stalled;
                             if b_stalled || m_stalled {
+                                guard.snapshot.session.watchdog_interruptions += 1;
                                 let name = if b_stalled {
                                     "WatchdogThreadB"
                                 } else {
@@ -609,12 +770,30 @@ impl AntiCheatGuardHandle {
         (Arc::clone(&self.main_monitor_tick_ms), self.start_instant)
     }
 
+    pub fn record_process_activity(&self, opened: usize, closed: usize) {
+        if let Ok(mut g) = self.shared.lock() {
+            g.snapshot.session.apps_opened_count =
+                g.snapshot.session.apps_opened_count.saturating_add(opened as u32);
+            g.snapshot.session.apps_closed_count =
+                g.snapshot.session.apps_closed_count.saturating_add(closed as u32);
+        }
+    }
+
+    pub fn mark_session_heartbeat_sent(&self) {
+        if let Ok(mut g) = self.shared.lock() {
+            g.snapshot.session.total_heartbeats_sent += 1;
+            g.snapshot.session.last_heartbeat_sent_at = Local::now().format("%H:%M:%S").to_string();
+        }
+    }
+
     pub fn sync_live_telemetry(
         &self,
         snap: &ScanSnapshot,
         deep: Option<&DeepScanResult>,
         mouse: &MouseAuditReport,
         macro_snap: &MacroMonitorSnapshot,
+        roblox_guard_snap: &RobloxGuardSnapshot,
+        match_code: &str,
     ) -> AntiCheatSnapshot {
         let mut g = match self.shared.lock() {
             Ok(guard) => guard,
@@ -644,6 +823,10 @@ impl AntiCheatGuardHandle {
         if !g.snapshot.integrity.watchdog_healthy {
             score = (score + 65).min(100);
             breakdown.push(("Watchdog phát hiện luồng bị đóng băng (Suspend)".to_string(), 65));
+        }
+        if g.snapshot.integrity.clock_tamper_detected {
+            score = (score + 75).min(100);
+            breakdown.push(("Phát hiện chỉnh lùi / tua đồng hồ hệ thống (Clock Tamper)".to_string(), 75));
         }
         if !g.snapshot.integrity.unsigned_injected_dlls.is_empty() {
             score = (score + 50).min(100);
@@ -743,16 +926,119 @@ impl AntiCheatGuardHandle {
                 score = (score + 35).min(100);
                 breakdown.push(("Windows đang bật Test-Signing / Kernel Debug".to_string(), 35));
             }
+            if d.system_integrity.vulnerable_driver_blocklist == Some(false) {
+                score = (score + 25).min(100);
+                breakdown.push(("Microsoft Vulnerable Driver Blocklist bị TẮT".to_string(), 25));
+            }
+            // Pillar 1: Suspicious recent kernel driver installs (Event 7045) & closed cheat apps (BAM)
+            let crit_7045 = d
+                .recent_driver_installs
+                .iter()
+                .filter(|r| r.severity >= Severity::High)
+                .count();
+            if crit_7045 > 0 {
+                score = (score + 45).min(100);
+                breakdown.push((
+                    format!("Driver nhân lạ vừa nạp trong 24h (Event 7045: {})", crit_7045),
+                    45,
+                ));
+                for r in d.recent_driver_installs.iter().filter(|r| r.severity >= Severity::High).take(2) {
+                    push_violation_locked(
+                        &mut g,
+                        "DRIVER_7045",
+                        45,
+                        format!("{} ({}) — {}", r.service_name, r.time_created, r.reason),
+                    );
+                }
+            }
+            let crit_bam = d
+                .recent_closed_apps
+                .iter()
+                .filter(|b| b.severity == Severity::Critical)
+                .count();
+            if crit_bam > 0 {
+                score = (score + 45).min(100);
+                breakdown.push((
+                    format!("App nghi hack/macro vừa chạy rồi đóng (BAM: {})", crit_bam),
+                    45,
+                ));
+                for b in d.recent_closed_apps.iter().filter(|b| b.severity == Severity::Critical).take(2) {
+                    push_violation_locked(
+                        &mut g,
+                        "BAM_CLOSED_APP",
+                        45,
+                        format!("{} ({} phút trước) — {}", b.exe_name, b.minutes_ago, b.reason),
+                    );
+                }
+            }
+            // Pillar 2: Modern Hardware Cheat (PCIe DMA FPGA / KMBox / Makcu / USB Serial COM)
+            if d.hardware_report.dma_risk_count > 0 {
+                score = (score + 80).min(100);
+                breakdown.push((
+                    format!("Phát hiện phần cứng PCIe DMA / FPGA ({})", d.hardware_report.dma_risk_count),
+                    80,
+                ));
+                for hw in d.hardware_report.findings.iter().filter(|f| f.severity == Severity::Critical).take(2) {
+                    push_violation_locked(
+                        &mut g,
+                        "HARDWARE_DMA_KMBOX",
+                        80,
+                        format!("{}: {}", hw.kind, hw.device_name),
+                    );
+                }
+            } else {
+                let crit_hw = d
+                    .hardware_report
+                    .findings
+                    .iter()
+                    .filter(|f| f.severity == Severity::Critical)
+                    .count();
+                let high_hw = d
+                    .hardware_report
+                    .findings
+                    .iter()
+                    .filter(|f| f.severity == Severity::High)
+                    .count();
+                if crit_hw > 0 {
+                    score = (score + 75).min(100);
+                    breakdown.push((format!("Mạch điều khiển KMBox / Makcu ({})", crit_hw), 75));
+                } else if high_hw > 0 {
+                    score = (score + 25).min(100);
+                    breakdown.push((
+                        format!("Cổng USB Serial / Vi điều khiển COM ({})", high_hw),
+                        25,
+                    ));
+                }
+            }
         }
 
-        // 4. Live Macro Spam + Mouse Suites / Drivers / Spoof HW
+        // 4. Live Roblox Guard Anti-Inject & Lua Executor Blocks
+        if !roblox_guard_snap.events.is_empty() {
+            score = (score + 90).min(100);
+            breakdown.push((
+                format!(
+                    "Roblox Guard chặn tấn công tiêm DLL / Lua Executor ({})",
+                    roblox_guard_snap.events.len()
+                ),
+                90,
+            ));
+            for ev in roblox_guard_snap.events.iter().take(3) {
+                push_violation_locked(&mut g, "ROBLOX_INJECT_BLOCK", 90, ev.detail.clone());
+            }
+        }
+
+        // 5. Live Macro Spam + Aimbot Snap + Uniform Randomizer + Mouse Suites / Drivers / Spoof HW
         for ma in &macro_snap.alerts {
             let pts = match ma.trigger_kind {
+                crate::models::MacroTriggerKind::AimbotSnapTrigger => 50,
+                crate::models::MacroTriggerKind::ComboReplayFingerprint => 45,
+                crate::models::MacroTriggerKind::RoboticComboRhythm => 45,
                 crate::models::MacroTriggerKind::SuperhumanSpeed => 40,
                 crate::models::MacroTriggerKind::MultiKeyComboMacro => 40,
                 crate::models::MacroTriggerKind::RoboticRegularity => 35,
                 crate::models::MacroTriggerKind::UltraShortMacroPulse => 35,
                 crate::models::MacroTriggerKind::SoftwareInjected => 35,
+                crate::models::MacroTriggerKind::UniformRandomizerMacro => 35,
                 crate::models::MacroTriggerKind::FixedCoordinateClick => 30,
             };
             score = (score + pts).min(100);
@@ -808,6 +1094,38 @@ impl AntiCheatGuardHandle {
         g.snapshot.risk_score = score;
         g.snapshot.risk_tier = RiskTier::from_score(score);
         g.snapshot.risk_breakdown = breakdown;
+
+        // Pillar 4: Update continuous Tournament Session Proof & Uptime
+        let uptime_s = self.start_instant.elapsed().as_secs();
+        let hrs = uptime_s / 3600;
+        let mins = (uptime_s % 3600) / 60;
+        let secs = uptime_s % 60;
+        g.snapshot.session.match_code = match_code.trim().to_string();
+        g.snapshot.session.uptime_secs = uptime_s;
+        g.snapshot.session.uptime_formatted = format!("{:02}:{:02}:{:02}", hrs, mins, secs);
+        if score > g.snapshot.session.peak_risk_score {
+            g.snapshot.session.peak_risk_score = score;
+        }
+        let self_ok = g.snapshot.integrity.text_intact
+            && g.snapshot.integrity.loader_apis_clean
+            && g.snapshot.integrity.watchdog_healthy
+            && !g.snapshot.integrity.debugger_detected
+            && !g.snapshot.integrity.hw_breakpoint_detected
+            && !g.snapshot.integrity.clock_tamper_detected;
+        let proof_input = format!(
+            "PCPRO-V26|{}|{}|{}|{}|{}|{}|{}|{}",
+            g.snapshot.session.session_id,
+            g.snapshot.session.match_code,
+            g.snapshot.hwid.composite_hwid,
+            g.snapshot.integrity.exe_sha256_short,
+            g.snapshot.session.started_at,
+            uptime_s / 30,
+            g.snapshot.session.peak_risk_score,
+            if self_ok { "OK" } else { "TAMPER" }
+        );
+        let ph = to_hex(&sha256(proof_input.as_bytes())).to_uppercase();
+        g.snapshot.session.proof_code = format!("PROOF-{}-{}-{}", &ph[..4], &ph[4..8], &ph[8..12]);
+
         g.snapshot.clone()
     }
 
@@ -855,11 +1173,24 @@ fn self_integrity_loop(
 ) {
     let mut sampler = ResourceSampler::new();
     let mut last_check = Instant::now() - Duration::from_secs(60);
+    let mut prev_mono = Instant::now();
+    let mut prev_wall = SystemTime::now();
 
     while !shutdown.load(Ordering::Relaxed) {
         if last_check.elapsed() >= Duration::from_millis(2500) {
             last_check = Instant::now();
             let (cpu_pct, ram_mb) = sampler.sample();
+
+            // Anti-Clock-Tampering: detect system clock set backwards (>10s) or jumped abnormally (>45s vs monotonic QPC)
+            let mono_step = prev_mono.elapsed().as_secs_f64();
+            let now_wall = SystemTime::now();
+            let wall_step = match now_wall.duration_since(prev_wall) {
+                Ok(d) => d.as_secs_f64(),
+                Err(e) => -(e.duration().as_secs_f64()),
+            };
+            prev_mono = Instant::now();
+            prev_wall = now_wall;
+            let clock_tampered_now = wall_step < -10.0 || (wall_step - mono_step).abs() > 45.0;
 
             let text_ok = if let Some(ref b) = baseline {
                 let slice = unsafe { std::slice::from_raw_parts(b.ptr, b.len) };
@@ -914,7 +1245,22 @@ fn self_integrity_loop(
                 g.snapshot.integrity.loader_apis_clean = loader_ok;
                 g.snapshot.integrity.debugger_detected = dbg;
                 g.snapshot.integrity.hw_breakpoint_detected = hw_bp;
+                if clock_tampered_now {
+                    g.snapshot.integrity.clock_tamper_detected = true;
+                }
                 g.snapshot.integrity.last_checked_at = Local::now().format("%H:%M:%S").to_string();
+
+                if clock_tampered_now {
+                    push_violation_locked(
+                        &mut g,
+                        "CLOCK_TAMPER",
+                        75,
+                        format!(
+                            "Phát hiện chỉnh đổi đồng hồ Windows bất thường (lệch {:.0}s so với đồng hồ thực)!",
+                            wall_step - mono_step
+                        ),
+                    );
+                }
 
                 if !text_ok {
                     push_violation_locked(
@@ -973,6 +1319,18 @@ pub fn run_anticheat_self_test() -> Value {
     let text_ok = baseline.as_ref().map(|b| b.len > 1000).unwrap_or(false);
     let loader_clean = check_loader_apis_clean();
     let (dbg, hw_bp) = check_debugger_and_hw_bp();
+    let kernel_shield = kernel_hw_audit::inspect_kernel_shield();
+    let drv_7045 = kernel_hw_audit::scan_recent_driver_installs_7045();
+    let bam_closed = kernel_hw_audit::scan_recent_closed_apps_bam(&[]);
+    let hw_audit = kernel_hw_audit::run_hardware_cheat_audit();
+    let exe_delete_locked = acquire_self_exe_delete_lock();
+    let dacl_hardened = harden_current_process_dacl();
+    let exe_sha256_short = compute_self_exe_sha256_short();
+    let roblox_guard_test = roblox_guard::run_roblox_guard_self_test();
+    let roblox_guard_ok = roblox_guard_test
+        .get("all_passed")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
 
     let mut sim = vec![0x55u8, 0x48, 0x89, 0xE5, 0x8B, 0x45, 0x10, 0xC3];
     let c1 = crc32(&sim);
@@ -985,16 +1343,35 @@ pub fn run_anticheat_self_test() -> Value {
         && loader_clean
         && !dbg
         && !hw_bp
-        && patch_detected;
+        && patch_detected
+        && exe_delete_locked
+        && dacl_hardened
+        && exe_sha256_short.len() == 16
+        && roblox_guard_ok;
 
     json!({
         "all_passed": all_ok,
         "hwid": hwid,
+        "exe_sha256_short": exe_sha256_short,
         "text_baseline_bytes": baseline.as_ref().map(|b| b.len).unwrap_or(0),
         "text_crc32": baseline.as_ref().map(|b| format!("{:08x}", b.crc32)).unwrap_or_default(),
         "loader_apis_clean": loader_clean,
         "debugger_detected": dbg,
         "hw_breakpoint_detected": hw_bp,
-        "byte_patch_sim_detected": patch_detected
+        "byte_patch_sim_detected": patch_detected,
+        "exe_delete_locked": exe_delete_locked,
+        "dacl_hardened": dacl_hardened,
+        "roblox_guard_test": roblox_guard_test,
+        "kernel_shield": kernel_shield,
+        "event_7045_count": drv_7045.len(),
+        "bam_recent_closed_count": bam_closed.len(),
+        "hardware_audit": {
+            "duration_ms": hw_audit.duration_ms,
+            "total_pci_checked": hw_audit.total_pci_checked,
+            "total_serial_ports": hw_audit.total_serial_ports,
+            "dma_risk_count": hw_audit.dma_risk_count,
+            "serial_board_count": hw_audit.serial_board_count,
+            "findings_count": hw_audit.findings.len()
+        }
     })
 }

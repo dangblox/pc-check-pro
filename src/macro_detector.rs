@@ -1,5 +1,6 @@
 use crate::models::{
-    LiveKeyTelemetry, MacroMonitorSnapshot, MacroSpamAlert, MacroTriggerKind, Severity,
+    LiveComboTelemetry, LiveKeyTelemetry, MacroMonitorSnapshot, MacroSpamAlert, MacroTriggerKind,
+    Severity,
 };
 use crate::win_api::{set_thread_low_priority, to_wide_null};
 use chrono::Local;
@@ -20,6 +21,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     PostMessageW, RegisterClassExW, HWND_MESSAGE, MSG, RI_KEY_BREAK, WINDOW_EX_STYLE,
     WINDOW_STYLE, WM_INPUT, WM_QUIT, WNDCLASSEXW,
 };
+
+#[link(name = "user32")]
+extern "system" {
+    fn MapVirtualKeyW(uCode: u32, uMapType: u32) -> u32;
+}
+const MAPVK_VSC_TO_VK: u32 = 1;
 
 // Virtual slots 0..255 = standard Windows VKeys; 256..260 = mouse buttons
 const NUM_SLOTS: usize = 264;
@@ -43,7 +50,9 @@ const RI_MOUSE_BTN5_UP: u16 = 0x0200;
 
 const MAX_ALERTS_STORED: usize = 40;
 const MAX_KEY_SAMPLES: usize = 28;
-const MAX_COMBO_HISTORY: usize = 24;
+const MAX_COMBO_HISTORY: usize = 30;
+const MAX_COMBO_MEMORY: usize = 48;
+const COMBO_MEMORY_WINDOW_MS: f64 = 120_000.0;
 
 // Burst resets if the key is idle for > 950 ms (prevents normal typing from ever accumulating)
 const BURST_IDLE_RESET_MS: f64 = 950.0;
@@ -81,14 +90,30 @@ impl SlotTracker {
 struct ComboEvent {
     slot: usize,
     down_ms: f64,
+    hold_ms: Option<f64>,
     injected: bool,
+}
+
+#[derive(Clone, Debug)]
+struct ComboBurstSignature {
+    slots: Vec<usize>,
+    dts: Vec<f64>,
+    ended_ms: f64,
 }
 
 pub struct MacroAnalysisEngine {
     slots: Vec<SlotTracker>,
     combo_history: VecDeque<ComboEvent>,
+    combo_memory: VecDeque<ComboBurstSignature>,
     last_combo_alert_ms: f64,
+    recent_injected_events: VecDeque<(usize, f64)>,
+    last_injected_backspace_ms: f64,
+    last_instant_inj_alert_ms: Option<f64>,
+    last_mouse_snap: Option<(i32, i32, f64)>,
+    recent_snap_triggers_ms: VecDeque<f64>,
+    last_snap_alert_ms: Option<f64>,
     live_telemetry: Option<LiveKeyTelemetry>,
+    live_combo: Option<LiveComboTelemetry>,
     alerts: Vec<MacroSpamAlert>,
     next_alert_id: u64,
     total_alerts_count: usize,
@@ -108,8 +133,16 @@ impl MacroAnalysisEngine {
         Self {
             slots: vec![SlotTracker::default(); NUM_SLOTS],
             combo_history: VecDeque::with_capacity(MAX_COMBO_HISTORY + 2),
+            combo_memory: VecDeque::with_capacity(MAX_COMBO_MEMORY + 2),
             last_combo_alert_ms: -100_000.0,
+            recent_injected_events: VecDeque::with_capacity(32),
+            last_injected_backspace_ms: -100_000.0,
+            last_instant_inj_alert_ms: None,
+            last_mouse_snap: None,
+            recent_snap_triggers_ms: VecDeque::with_capacity(16),
+            last_snap_alert_ms: None,
             live_telemetry: None,
+            live_combo: None,
             alerts: Vec::new(),
             next_alert_id: 1,
             total_alerts_count: 0,
@@ -119,13 +152,22 @@ impl MacroAnalysisEngine {
         }
     }
 
+    #[allow(dead_code)]
     pub fn clear_all(&mut self) {
         for s in &mut self.slots {
             *s = SlotTracker::default();
         }
         self.combo_history.clear();
+        self.combo_memory.clear();
         self.last_combo_alert_ms = -100_000.0;
+        self.recent_injected_events.clear();
+        self.last_injected_backspace_ms = -100_000.0;
+        self.last_instant_inj_alert_ms = None;
+        self.last_mouse_snap = None;
+        self.recent_snap_triggers_ms.clear();
+        self.last_snap_alert_ms = None;
         self.live_telemetry = None;
+        self.live_combo = None;
         self.alerts.clear();
         self.total_alerts_count = 0;
         self.critical_alerts_count = 0;
@@ -135,6 +177,69 @@ impl MacroAnalysisEngine {
 
     /// Feed a raw key/button down or up event with monotonic millisecond timestamp `now_ms`.
     /// `is_injected` = true when Windows Raw Input reports `header.hDevice == NULL` (SendInput/AHK/macro).
+    /// Feed an extreme single-packet mouse movement delta (|dx|+|dy| >= 140 raw counts)
+    /// to detect Aimbot 1-frame teleport snaps or Snap-to-Click (<45ms) patterns with 0% normal-move CPU!
+    pub fn on_mouse_snap(&mut self, dx: i32, dy: i32, now_ms: f64) {
+        let mag = dx.abs() + dy.abs();
+        if mag < 140 {
+            return;
+        }
+        // Extreme single-packet teleport (>= 450 raw counts in 1 Raw Input packet)
+        if mag >= 450 {
+            self.register_snap_trigger(mag, 0.0, now_ms);
+        } else {
+            self.last_mouse_snap = Some((dx, dy, now_ms));
+        }
+    }
+
+    fn register_snap_trigger(&mut self, snap_mag: i32, click_delay_ms: f64, now_ms: f64) {
+        self.recent_snap_triggers_ms.push_back(now_ms);
+        while let Some(&front) = self.recent_snap_triggers_ms.front() {
+            if (now_ms - front) > 20_000.0 {
+                self.recent_snap_triggers_ms.pop_front();
+            } else {
+                break;
+            }
+        }
+        if self.recent_snap_triggers_ms.len() >= 3 {
+            let cd_ok = self
+                .last_snap_alert_ms
+                .map(|p| (now_ms - p) >= 8_000.0)
+                .unwrap_or(true);
+            if cd_ok {
+                self.last_snap_alert_ms = Some(now_ms);
+                let count = self.recent_snap_triggers_ms.len();
+                let detail = if click_delay_ms <= 0.5 {
+                    format!(
+                        "Phát hiện {} cú nhảy tâm tức thời phi vật lý ({} raw counts trong 1 gói) trong 20 giây — Nghi vấn Silent Aim / Aimbot Snap!",
+                        count, snap_mag
+                    )
+                } else {
+                    format!(
+                        "Phát hiện {} cú giật tâm cực lớn ({} counts) kèm click bắn tức thì sau {:.1}ms (<45ms) trong 20 giây — Nghi vấn Aimbot / Triggerbot!",
+                        count, snap_mag, click_delay_ms
+                    )
+                };
+                self.record_alert(
+                    "Quỹ Đạo Chuột (Aimbot Snap)".to_string(),
+                    MacroTriggerKind::AimbotSnapTrigger,
+                    Severity::Critical,
+                    count as f64,
+                    click_delay_ms,
+                    0.0,
+                    0.0,
+                    0.0,
+                    None,
+                    None,
+                    count,
+                    false,
+                    detail,
+                    Vec::new(),
+                );
+            }
+        }
+    }
+
     pub fn on_input_event(&mut self, slot: usize, is_down: bool, is_injected: bool, now_ms: f64) {
         self.on_input_event_xy(slot, is_down, is_injected, None, now_ms);
     }
@@ -150,8 +255,12 @@ impl MacroAnalysisEngine {
         if slot >= NUM_SLOTS {
             return;
         }
-        // Ignore pure modifier keys for standalone spam unless software-injected,
-        // because gamers often tap Shift/Ctrl/Alt rapidly in movement tech
+        // Ignore IME Unicode VK_PACKET (0xE7) & multimedia/browser keys (0xA6..=0xB7)
+        // so Vietnamese IME (EVKey / UniKey) and volume keys NEVER trigger false positives!
+        if slot == 0xE7 || (0xA6..=0xB7).contains(&slot) {
+            return;
+        }
+
         let is_mouse_slot = slot >= SLOT_MOUSE_LMB;
 
         if is_down {
@@ -173,8 +282,25 @@ impl MacroAnalysisEngine {
             self.slots[slot].last_down_ms = now_ms;
             self.slots[slot].last_make_event_ms = now_ms;
 
-            if is_injected {
+            // Detect whether this software-injected event is a harmless Vietnamese IME (EVKey/UniKey) replacement:
+            // EVKey/UniKey ALWAYS sends Backspace (0x08) first, followed within ~120ms by 1-2 replacement letters.
+            let is_ime_artifact = if is_injected {
+                if slot == 0x08 {
+                    self.last_injected_backspace_ms = now_ms;
+                    // Only allow Backspace itself to trigger if spammed >= 6 times rapidly in evaluate_slot
+                    true
+                } else {
+                    (0x41..=0x5A).contains(&slot)
+                        && (now_ms - self.last_injected_backspace_ms) <= 120.0
+                }
+            } else {
+                false
+            };
+
+            let effective_injected = is_injected && !is_ime_artifact;
+            if effective_injected {
                 self.total_injected_events += 1;
+                self.handle_instant_software_injection(slot, None, now_ms);
             }
 
             // Reset burst if idle gap exceeded threshold (ensures normal typing never accumulates)
@@ -187,46 +313,376 @@ impl MacroAnalysisEngine {
             self.slots[slot].taps.push_back(TapRecord {
                 down_ms: now_ms,
                 hold_ms: None,
-                injected: is_injected,
+                injected: effective_injected,
                 cursor_xy,
             });
             while self.slots[slot].taps.len() > MAX_KEY_SAMPLES {
                 self.slots[slot].taps.pop_front();
             }
 
+            // Check Snap-to-Click Aimbot / Triggerbot: LMB click within 45ms after a massive 1-packet mouse snap!
+            if slot == SLOT_MOUSE_LMB {
+                if let Some((sdx, sdy, snap_ts)) = self.last_mouse_snap.take() {
+                    let delay = now_ms - snap_ts;
+                    if (0.0..=45.0).contains(&delay) {
+                        self.register_snap_trigger(sdx.abs() + sdy.abs(), delay, now_ms);
+                    }
+                }
+            }
+
             // Analyze this single key/button burst
             self.evaluate_slot(slot, is_mouse_slot, now_ms);
 
-            // Track cross-key rapid combo sequences (only while rapid < 320ms; cleared on idle -> never stores typing!)
+            // Track cross-key rapid combo sequences (only while rapid < 420ms; archive burst fingerprint on idle!)
             if let Some(last_c) = self.combo_history.back() {
-                if (now_ms - last_c.down_ms) > 360.0 {
+                if (now_ms - last_c.down_ms) > 420.0 {
+                    self.archive_combo_burst(last_c.down_ms);
                     self.combo_history.clear();
                 }
             }
             self.combo_history.push_back(ComboEvent {
                 slot,
                 down_ms: now_ms,
-                injected: is_injected,
+                hold_ms: None,
+                injected: effective_injected,
             });
             while self.combo_history.len() > MAX_COMBO_HISTORY {
                 self.combo_history.pop_front();
             }
             self.evaluate_combo_sequence(now_ms);
         } else {
-            // KeyUp / ButtonUp: record hold duration on the latest tap of this slot
+            // KeyUp / ButtonUp: record hold duration on the latest tap of this slot & combo_history
             if self.slots[slot].is_down {
-                let hold = (now_ms - self.slots[slot].last_down_ms).max(0.1);
+                let hold = (now_ms - self.slots[slot].last_down_ms).max(0.05);
                 self.slots[slot].is_down = false;
+                let mut was_effective_injected = false;
                 if let Some(last) = self.slots[slot].taps.back_mut() {
+                    was_effective_injected = last.injected;
                     if last.hold_ms.is_none() && hold < 2000.0 {
                         last.hold_ms = Some(hold);
                     }
                 }
-                // Re-evaluate hold-time pulse stats if active burst >= 8 taps
-                if self.slots[slot].taps.len() >= 8 {
+                if hold < 2000.0 {
+                    for ev in self.combo_history.iter_mut().rev() {
+                        if ev.slot == slot && ev.hold_ms.is_none() {
+                            ev.hold_ms = Some(hold);
+                            break;
+                        }
+                    }
+                }
+                // INSTANT 1-SHOT CATCH: even a SINGLE non-IME software-injected key released in <= 12ms
+                // (e.g. Auto-Parry / 1-tap macro firing a synthetic SendInput pulse!) is flagged immediately!
+                if was_effective_injected && hold <= 12.0 {
+                    self.handle_instant_software_injection(slot, Some(hold), now_ms);
+                }
+                // Re-evaluate single-key ultra-short pulse as soon as >= 5 taps complete
+                if self.slots[slot].taps.len() >= 5 {
                     self.evaluate_slot(slot, is_mouse_slot, now_ms);
                 }
+                // Check first-burst ultra-short hardware combo holds (>= 3 distinct keys all held <= 12ms!)
+                if self.combo_history.len() >= 3 {
+                    self.evaluate_combo_ultrashort_holds(now_ms);
+                }
             }
+        }
+    }
+
+    /// Catches software-injected (SendInput / keybd_event / AHK / Python / macro tool) keys
+    /// IMMEDIATELY when fired anywhere on Windows — no focus, no text box, no waiting for 4 identical taps!
+    fn handle_instant_software_injection(
+        &mut self,
+        slot: usize,
+        completed_hold_ms: Option<f64>,
+        now_ms: f64,
+    ) {
+        if completed_hold_ms.is_none() {
+            self.recent_injected_events.push_back((slot, now_ms));
+            while let Some(&(_, ts)) = self.recent_injected_events.front() {
+                if (now_ms - ts) > 2500.0 {
+                    self.recent_injected_events.pop_front();
+                } else {
+                    break;
+                }
+            }
+        }
+
+        let count = self.recent_injected_events.len();
+        let key_name = slot_to_display_name(slot);
+
+        // Immediately surface live telemetry even on the very 1st injected key!
+        if count == 1 && completed_hold_ms.is_none() {
+            self.live_telemetry = Some(LiveKeyTelemetry {
+                key_name: key_name.clone(),
+                current_rate_per_sec: 1.0,
+                peak_rate_per_sec: 1.0,
+                avg_interval_ms: 0.0,
+                stddev_ms: None,
+                mad_ms: None,
+                entropy_bits: None,
+                avg_hold_ms: None,
+                hold_stddev_ms: None,
+                burst_taps: 1,
+                is_software_injected: true,
+                severity: Severity::High,
+                status_text: "PHÁT HIỆN PHÍM GIẢ LẬP SendInput (hDevice=0)!".to_string(),
+                recent_intervals_ms: Vec::new(),
+            });
+            return;
+        }
+
+        // Trigger Critical alert immediately when:
+        //  - >= 2 non-IME injected keys/buttons fired within 2.5s (same key OR combo like I->O, 1->Z, even 0ms!), OR
+        //  - even 1 single non-IME injected key finished with a machine-short hold <= 12ms!
+        let trigger_now = count >= 2 || completed_hold_ms.map(|h| h <= 12.0).unwrap_or(false);
+        if !trigger_now {
+            return;
+        }
+
+        let cd_ok = self
+            .last_instant_inj_alert_ms
+            .map(|prev| (now_ms - prev) >= ALERT_COOLDOWN_MS)
+            .unwrap_or(true);
+        if !cd_ok {
+            return;
+        }
+
+        let distinct: std::collections::HashSet<usize> = self
+            .recent_injected_events
+            .iter()
+            .map(|&(s, _)| s)
+            .collect();
+
+        let mut dts: Vec<f64> = Vec::new();
+        for pair in self.recent_injected_events.make_contiguous().windows(2) {
+            let dt = (pair[1].1 - pair[0].1).max(0.05);
+            if dt <= 2500.0 {
+                dts.push(dt);
+            }
+        }
+        let mean_ms = if dts.is_empty() {
+            completed_hold_ms.unwrap_or(1.0)
+        } else {
+            dts.iter().sum::<f64>() / dts.len() as f64
+        };
+        let rate = if mean_ms > 0.05 {
+            (1000.0 / mean_ms).min(200.0)
+        } else {
+            200.0
+        };
+        let sd = if dts.len() >= 2 {
+            let v = dts.iter().map(|x| (x - mean_ms).powi(2)).sum::<f64>() / dts.len() as f64;
+            v.sqrt()
+        } else {
+            0.0
+        };
+        let vis: Vec<f32> = dts.iter().rev().take(16).rev().map(|&v| v as f32).collect();
+
+        let (label, detail) = if let Some(hold) = completed_hold_ms {
+            if count <= 1 {
+                (
+                    key_name.clone(),
+                    format!(
+                        "{} vừa được TUNG RA TỨC THÌ bằng phần mềm giả lập (SendInput, hDevice=0, xung nhấn chỉ {:.1}ms) — Bắt ngay không cần gõ vào cửa sổ!",
+                        key_name, hold
+                    ),
+                )
+            } else {
+                let seq = self
+                    .recent_injected_events
+                    .iter()
+                    .rev()
+                    .take(6)
+                    .rev()
+                    .map(|&(s, _)| slot_to_short_name(s))
+                    .collect::<Vec<_>>()
+                    .join(" → ");
+                (
+                    if distinct.len() >= 2 {
+                        format!("Macro {}", seq)
+                    } else {
+                        key_name.clone()
+                    },
+                    format!(
+                        "Phát hiện {} phím GIẢ LẬP PHẦN MỀM ({}, SendInput hDevice=0, cách nhau TB {:.1}ms) ngay khi tung phím!",
+                        count, seq, mean_ms
+                    ),
+                )
+            }
+        } else if distinct.len() >= 2 {
+            let seq = self
+                .recent_injected_events
+                .iter()
+                .rev()
+                .take(6)
+                .rev()
+                .map(|&(s, _)| slot_to_short_name(s))
+                .collect::<Vec<_>>()
+                .join(" → ");
+            (
+                format!("Macro {}", seq),
+                format!(
+                    "Tổ hợp {} ({} phím giả lập SendInput hDevice=0, cách nhau TB {:.1}ms) vừa được phần mềm Macro tung ra tức thì!",
+                    seq, count, mean_ms
+                ),
+            )
+        } else {
+            (
+                key_name.clone(),
+                format!(
+                    "{} vừa bị phần mềm Macro tung ra {} lần liên tiếp (SendInput hDevice=0, TB {:.1}ms)!",
+                    key_name, count, mean_ms
+                ),
+            )
+        };
+
+        // Update live telemetry immediately so the user sees it on Tổng Quan right away!
+        if distinct.len() >= 2 {
+            let seq = self
+                .recent_injected_events
+                .iter()
+                .rev()
+                .take(6)
+                .rev()
+                .map(|&(s, _)| slot_to_short_name(s))
+                .collect::<Vec<_>>()
+                .join(" → ");
+            self.live_combo = Some(LiveComboTelemetry {
+                sequence_label: seq,
+                step_count: count,
+                actions_per_sec: rate,
+                avg_step_ms: mean_ms,
+                rhythm_stddev_ms: sd,
+                severity: Severity::Critical,
+                status_text: "MACRO GIẢ LẬP SendInput (BẮT TỨC THÌ)!".to_string(),
+                recent_intervals_ms: vis.clone(),
+            });
+        } else {
+            self.live_telemetry = Some(LiveKeyTelemetry {
+                key_name: key_name.clone(),
+                current_rate_per_sec: rate,
+                peak_rate_per_sec: rate,
+                avg_interval_ms: mean_ms,
+                stddev_ms: Some(sd),
+                mad_ms: Some(sd),
+                entropy_bits: None,
+                avg_hold_ms: completed_hold_ms,
+                hold_stddev_ms: None,
+                burst_taps: count,
+                is_software_injected: true,
+                severity: Severity::Critical,
+                status_text: "MACRO GIẢ LẬP SendInput (BẮT TỨC THÌ)!".to_string(),
+                recent_intervals_ms: vis.clone(),
+            });
+        }
+
+        self.last_instant_inj_alert_ms = Some(now_ms);
+        self.slots[slot].last_alert_ms = Some(now_ms);
+        self.record_alert(
+            label,
+            MacroTriggerKind::SoftwareInjected,
+            Severity::Critical,
+            rate,
+            mean_ms,
+            sd,
+            sd,
+            compute_shannon_entropy(&dts, 2.0),
+            completed_hold_ms,
+            None,
+            count,
+            true,
+            detail,
+            vis,
+        );
+    }
+
+    /// Catches hardware/driver 1-button combo macros on the VERY FIRST FIRE when >= 3 distinct keys
+    /// in a rapid burst all have sub-human ultra-short machine hold pulses (<= 12ms)!
+    fn evaluate_combo_ultrashort_holds(&mut self, now_ms: f64) {
+        if (now_ms - self.last_combo_alert_ms) < ALERT_COOLDOWN_MS {
+            return;
+        }
+        let len = self.combo_history.len();
+        let take_n = len.min(8);
+        let tail: Vec<&ComboEvent> = self.combo_history.iter().skip(len - take_n).collect();
+        let completed: Vec<(&ComboEvent, f64)> = tail
+            .iter()
+            .filter_map(|&e| e.hold_ms.map(|h| (e, h)))
+            .collect();
+        if completed.len() < 3 {
+            return;
+        }
+        let distinct: std::collections::HashSet<usize> =
+            completed.iter().map(|(e, _)| e.slot).collect();
+        if distinct.len() < 3 {
+            return;
+        }
+        let span = completed.last().unwrap().0.down_ms - completed.first().unwrap().0.down_ms;
+        if span > 700.0 {
+            return;
+        }
+        let holds: Vec<f64> = completed.iter().map(|(_, h)| *h).collect();
+        let mean_hold = holds.iter().sum::<f64>() / holds.len() as f64;
+        let hold_var =
+            holds.iter().map(|x| (x - mean_hold).powi(2)).sum::<f64>() / holds.len() as f64;
+        let hold_sd = hold_var.sqrt();
+        let all_micro_holds = holds.iter().all(|&h| h <= 12.0);
+        let four_key_tight = completed.len() >= 4 && mean_hold <= 14.0 && hold_sd <= 2.5;
+
+        if all_micro_holds || four_key_tight {
+            self.last_combo_alert_ms = now_ms;
+            let seq_lbl = completed
+                .iter()
+                .map(|(e, _)| slot_to_short_name(e.slot))
+                .collect::<Vec<_>>()
+                .join(" → ");
+            let mut dts = Vec::new();
+            for pair in completed.windows(2) {
+                dts.push((pair[1].0.down_ms - pair[0].0.down_ms).max(0.05));
+            }
+            let step_mean = if dts.is_empty() {
+                0.0
+            } else {
+                dts.iter().sum::<f64>() / dts.len() as f64
+            };
+            let aps = if span > 1.0 {
+                ((completed.len() - 1) as f64) * 1000.0 / span
+            } else {
+                200.0
+            };
+            let detail = format!(
+                "Tổ hợp {} ({} phím khác nhau) đều có thời gian giữ phím siêu ngắn kiểu máy (TB {:.1}ms ± {:.2}ms) — Bắt Macro Combo 1 nút ngay lần tung đầu tiên!",
+                seq_lbl,
+                distinct.len(),
+                mean_hold,
+                hold_sd
+            );
+            let vis: Vec<f32> = dts.iter().map(|&v| v as f32).collect();
+            self.live_combo = Some(LiveComboTelemetry {
+                sequence_label: seq_lbl.clone(),
+                step_count: completed.len(),
+                actions_per_sec: aps,
+                avg_step_ms: step_mean,
+                rhythm_stddev_ms: hold_sd,
+                severity: Severity::Critical,
+                status_text: "XUNG GIỮ PHÍM SIÊU NGẮN (MACRO COMBO)!".to_string(),
+                recent_intervals_ms: vis.clone(),
+            });
+            self.record_alert(
+                format!("Combo {}", seq_lbl),
+                MacroTriggerKind::RoboticComboRhythm,
+                Severity::Critical,
+                aps,
+                step_mean,
+                hold_sd,
+                hold_sd,
+                compute_shannon_entropy(&dts, 2.0),
+                Some(mean_hold),
+                Some(hold_sd),
+                completed.len(),
+                completed.iter().any(|(e, _)| e.injected),
+                detail,
+                vis,
+            );
         }
     }
 
@@ -240,6 +696,7 @@ impl MacroAnalysisEngine {
         // Compute inter-tap intervals (ms) over recent taps within the active burst
         let mut intervals: Vec<f64> = Vec::with_capacity(n_taps);
         let mut holds: Vec<f64> = Vec::with_capacity(n_taps);
+        let mut flights: Vec<f64> = Vec::with_capacity(n_taps);
         let mut injected_count: usize = 0;
         let mut same_xy_pairs: usize = 0;
         let mut xy_pairs_total: usize = 0;
@@ -254,8 +711,16 @@ impl MacroAnalysisEngine {
             }
             if idx > 0 {
                 let dt = t.down_ms - taps[idx - 1].down_ms;
-                if dt > 0.2 && dt <= 650.0 {
-                    intervals.push(dt);
+                if dt >= 0.0 && dt <= 650.0 {
+                    intervals.push(dt.max(0.05));
+                }
+                // Release-to-next-press ("Flight Time") — catches macros that randomize Hold time
+                // while keeping a fixed Sleep(X) between KeyUp and next KeyDown!
+                if let Some(prev_hold) = taps[idx - 1].hold_ms {
+                    let flight = t.down_ms - (taps[idx - 1].down_ms + prev_hold);
+                    if (0.5..=500.0).contains(&flight) {
+                        flights.push(flight);
+                    }
                 }
                 if is_mouse {
                     if let (Some(a), Some(b)) = (taps[idx - 1].cursor_xy, t.cursor_xy) {
@@ -395,10 +860,12 @@ impl MacroAnalysisEngine {
             }
         }
 
-        // Rule 4: Ultra-short fixed Macro Pulse (human fingers can't consistently tap & release in <= 13ms with <= 2.2ms variance!)
-        if detected.is_none() && holds.len() >= 9 && mean_ms <= 380.0 {
+        // Rule 4: Ultra-short fixed Macro Pulse (fast-trigger at >= 5 taps if hold <= 10ms, or >= 9 taps if hold <= 14ms!)
+        if detected.is_none() && holds.len() >= 5 && mean_ms <= 380.0 {
             if let (Some(hm), Some(hs)) = (avg_hold_ms, hold_stddev_ms) {
-                if hm <= 14.0 && hs <= 2.4 {
+                let fast_ultra_short = holds.len() >= 5 && hm <= 10.0 && hs <= 2.2;
+                let steady_short = holds.len() >= 9 && hm <= 14.0 && hs <= 2.4;
+                if fast_ultra_short || steady_short {
                     detected = Some((
                         MacroTriggerKind::UltraShortMacroPulse,
                         Severity::Critical,
@@ -428,6 +895,89 @@ impl MacroAnalysisEngine {
                     entropy_bits
                 ),
             ));
+        }
+
+        // Rule 6: Uniform Randomizer ("Humanized Macro") Detector
+        // Catches cheats using Sleep(Random(a, b)) to dodge simple StdDev checks!
+        // Uniform U(a,b) has excess kurtosis ~ -1.20, skewness ~ 0, range/stddev ~ sqrt(12) = 3.464.
+        if detected.is_none() && intervals.len() >= 18 && mean_ms <= 240.0 && stddev_ms >= 4.0 {
+            let (skew, ex_kurt, range_sd) = compute_distribution_shape(&intervals, mean_ms, stddev_ms);
+            let tight_hold = hold_stddev_ms.map(|hs| hs <= 3.2).unwrap_or(false);
+            let uniform_box = ex_kurt <= -0.95
+                && skew.abs() <= 0.30
+                && (3.05..=3.85).contains(&range_sd);
+            if uniform_box && (tight_hold || (intervals.len() >= 22 && ex_kurt <= -1.05)) {
+                detected = Some((
+                    MacroTriggerKind::UniformRandomizerMacro,
+                    Severity::High,
+                    format!(
+                        "{} có phân bố nhịp kiểu hộp Uniform nhân tạo ({} nhịp, TB {:.1}ms ± {:.1}ms, Kurtosis {:.2}, Skew {:.2}) — Nghi vấn Macro gắn Randomizer giả người!",
+                        key_name, n_taps, mean_ms, stddev_ms, ex_kurt, skew
+                    ),
+                ));
+            }
+        }
+
+        // Rule 7 (SMART): Fixed Release-to-Press Flight Time ("Sleep(X) after KeyUp") Detector!
+        // Defeats smart macros that randomize Hold duration (e.g. 20..50ms) to break Down-to-Down StdDev
+        // while still waiting a constant Sleep(X)ms between releasing the key and pressing it again!
+        if detected.is_none() && flights.len() >= 10 && mean_ms <= 360.0 {
+            let fm = flights.iter().sum::<f64>() / flights.len() as f64;
+            let fvar = flights.iter().map(|x| (x - fm).powi(2)).sum::<f64>() / flights.len() as f64;
+            let fsd = fvar.sqrt();
+            let (_, fmad, finlier) = compute_robust_regularity(&flights);
+            if fm <= 300.0 && (fsd <= 2.2 || (fmad <= 1.1 && finlier >= 0.85)) {
+                detected = Some((
+                    MacroTriggerKind::RoboticRegularity,
+                    Severity::Critical,
+                    format!(
+                        "{} có khoảng nghỉ thả→nhấn (Flight Time) cố định như máy ({:.1}ms ± {:.2}ms, MAD ±{:.2}ms qua {} nhịp) dù thời gian giữ phím thay đổi — Dấu hiệu Macro né StdDev!",
+                        key_name, fm, fsd, fmad, flights.len()
+                    ),
+                ));
+            }
+        }
+
+        // Rule 8 (SMART): Same-Key Alternating 2-Phase Rhythm Macro (e.g. 40ms -> 120ms -> 40ms -> 120ms)!
+        // Defeats macros that deliberately alternate 2 delays on the same key to inflate overall StdDev!
+        if detected.is_none() && intervals.len() >= 12 && mean_ms <= 320.0 && stddev_ms > 5.0 {
+            let evens: Vec<f64> = intervals.iter().step_by(2).copied().collect();
+            let odds: Vec<f64> = intervals.iter().skip(1).step_by(2).copied().collect();
+            if evens.len() >= 6 && odds.len() >= 6 {
+                let em = evens.iter().sum::<f64>() / evens.len() as f64;
+                let om = odds.iter().sum::<f64>() / odds.len() as f64;
+                let esd = (evens.iter().map(|x| (x - em).powi(2)).sum::<f64>() / evens.len() as f64).sqrt();
+                let osd = (odds.iter().map(|x| (x - om).powi(2)).sum::<f64>() / odds.len() as f64).sqrt();
+                if (em - om).abs() >= 12.0 && esd <= 2.2 && osd <= 2.2 {
+                    detected = Some((
+                        MacroTriggerKind::RoboticRegularity,
+                        Severity::Critical,
+                        format!(
+                            "{} lặp nhịp 2 pha xen kẽ y hệt máy ([{:.1}ms ± {:.2}ms] ↔ [{:.1}ms ± {:.2}ms] qua {} nhịp) — Dấu hiệu Macro giả lập lệch nhịp!",
+                            key_name, em, esd, om, osd, intervals.len()
+                        ),
+                    ));
+                }
+            }
+        }
+
+        // Rule 9 (SMART): Sustained High-Speed Zero-Fatigue Drift + Tight Hold Macro (jittered ±6-8ms macro)
+        if detected.is_none() && intervals.len() >= 18 && mean_ms <= 105.0 && stddev_ms <= 8.5 {
+            if let Some(hs) = hold_stddev_ms {
+                let half = intervals.len() / 2;
+                let m1 = intervals[..half].iter().sum::<f64>() / half as f64;
+                let m2 = intervals[half..].iter().sum::<f64>() / (intervals.len() - half) as f64;
+                if hs <= 3.0 && (m1 - m2).abs() <= 3.2 {
+                    detected = Some((
+                        MacroTriggerKind::UniformRandomizerMacro,
+                        Severity::High,
+                        format!(
+                            "{} duy trì tốc độ cao {:.1}/s suốt {} nhịp không mỏi tay (lệch nửa đầu/sau chỉ {:.1}ms, giữ phím ±{:.2}ms) — Nghi vấn Macro gắn nhiễu nhẹ!",
+                            key_name, inst_rate, n_taps, (m1 - m2).abs(), hs
+                        ),
+                    ));
+                }
+            }
         }
 
         // Update live telemetry ONLY when a key is actively being spammed (>= 4 rapid taps)
@@ -498,51 +1048,251 @@ impl MacroAnalysisEngine {
         }
     }
 
-    /// Detect repeating 2-key or 3-key combo macros (e.g. R -> E -> R -> E or R -> LMB -> R -> LMB)
-    /// firing at superhuman speed or machine-regular cycle intervals.
-    fn evaluate_combo_sequence(&mut self, now_ms: f64) {
-        if (now_ms - self.last_combo_alert_ms) < ALERT_COOLDOWN_MS {
+    /// Archives a completed 3-to-8 key gaming combo burst so identical-rhythm 1-button macro combos
+    /// replayed across separate fights (seconds/minutes apart!) are caught immediately.
+    fn archive_combo_burst(&mut self, ended_ms: f64) {
+        let len = self.combo_history.len();
+        if !(3..=8).contains(&len) {
             return;
         }
-        let len = self.combo_history.len();
-        if len < 10 {
+        let slots: Vec<usize> = self.combo_history.iter().map(|e| e.slot).collect();
+        let distinct: std::collections::HashSet<usize> = slots.iter().copied().collect();
+        if distinct.len() < 2 {
+            return;
+        }
+        let mut dts = Vec::with_capacity(len - 1);
+        for i in 1..len {
+            let dt = self.combo_history[i].down_ms - self.combo_history[i - 1].down_ms;
+            if dt < 0.0 || dt > 300.0 {
+                return;
+            }
+            dts.push(dt.max(0.05));
+        }
+        let mean = dts.iter().sum::<f64>() / dts.len() as f64;
+        if mean > 210.0 {
             return;
         }
 
-        // Check repeating cycle lengths k = 2 or k = 3 at the tail of combo_history
-        for k in [2usize, 3usize] {
-            let needed = k * 4; // at least 4 full repeating cycles (8 or 12 events)
+        // Purge expired signatures older than 120s
+        while let Some(front) = self.combo_memory.front() {
+            if (ended_ms - front.ended_ms) > COMBO_MEMORY_WINDOW_MS {
+                self.combo_memory.pop_front();
+            } else {
+                break;
+            }
+        }
+        self.combo_memory.push_back(ComboBurstSignature {
+            slots,
+            dts,
+            ended_ms,
+        });
+        while self.combo_memory.len() > MAX_COMBO_MEMORY {
+            self.combo_memory.pop_front();
+        }
+    }
+
+    /// Multi-layer Key-Combo Rhythm Detector:
+    ///   A. Phase-aligned repeating combo cycles (2..=5 keys, catches asymmetric rhythms like 25ms/140ms!)
+    ///   B. Cross-fight identical-rhythm combo replay (3..=8 keys replayed seconds later within +-2.2ms!)
+    ///   C. Single-burst absurdly uniform multi-key rhythm (StdDev <= 2ms) or sub-human micro-staggered burst!
+    fn evaluate_combo_sequence(&mut self, now_ms: f64) {
+        let len = self.combo_history.len();
+        if len < 3 {
+            return;
+        }
+
+        // Update Live Combo Telemetry for active multi-key chains (>= 4 rapid events, >= 2 distinct keys)
+        if len >= 4 {
+            let take_n = len.min(12);
+            let recent: Vec<&ComboEvent> = self.combo_history.iter().skip(len - take_n).collect();
+            let distinct: std::collections::HashSet<usize> = recent.iter().map(|e| e.slot).collect();
+            if distinct.len() >= 2 {
+                let mut dts = Vec::with_capacity(take_n - 1);
+                for i in 1..take_n {
+                    let dt = recent[i].down_ms - recent[i - 1].down_ms;
+                    if dt >= 0.0 && dt <= 420.0 {
+                        dts.push(dt.max(0.05));
+                    }
+                }
+                if dts.len() >= 3 {
+                    let mean = dts.iter().sum::<f64>() / dts.len() as f64;
+                    let var = dts.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / dts.len() as f64;
+                    let sd = var.sqrt();
+                    let span = recent[take_n - 1].down_ms - recent[0].down_ms;
+                    let aps = if span > 1.0 {
+                        ((take_n - 1) as f64) * 1000.0 / span
+                    } else {
+                        0.0
+                    };
+                    if mean <= 280.0 {
+                        let seq_lbl = recent
+                            .iter()
+                            .rev()
+                            .take(6)
+                            .rev()
+                            .map(|e| slot_to_short_name(e.slot))
+                            .collect::<Vec<_>>()
+                            .join(" → ");
+                        let (sev, st) = if sd <= 2.2 && dts.len() >= 5 {
+                            (Severity::Critical, "NHỊP TỔ HỢP ĐỀU VÔ LÝ!".to_string())
+                        } else if aps >= 20.0 && dts.len() >= 5 {
+                            (Severity::High, format!("Xả tổ hợp cực nhanh ({:.1}/s)", aps))
+                        } else {
+                            (Severity::Clean, "Nhịp tổ hợp tự nhiên".to_string())
+                        };
+                        self.live_combo = Some(LiveComboTelemetry {
+                            sequence_label: seq_lbl,
+                            step_count: take_n,
+                            actions_per_sec: aps,
+                            avg_step_ms: mean,
+                            rhythm_stddev_ms: sd,
+                            severity: sev,
+                            status_text: st,
+                            recent_intervals_ms: dts.iter().map(|&v| v as f32).collect(),
+                        });
+                    }
+                }
+            }
+        }
+
+        if (now_ms - self.last_combo_alert_ms) < ALERT_COOLDOWN_MS {
+            return;
+        }
+
+        // LAYER B: Cross-Fight Identical-Rhythm Combo Replay (3..=8 keys matching a prior burst!)
+        if (3..=8).contains(&len) && !self.combo_memory.is_empty() {
+            let cur_slots: Vec<usize> = self.combo_history.iter().map(|e| e.slot).collect();
+            let distinct: std::collections::HashSet<usize> = cur_slots.iter().copied().collect();
+            if distinct.len() >= 2 {
+                let mut cur_dts = Vec::with_capacity(len - 1);
+                let mut valid_cur = true;
+                for i in 1..len {
+                    let dt = self.combo_history[i].down_ms - self.combo_history[i - 1].down_ms;
+                    if dt < 0.0 || dt > 300.0 {
+                        valid_cur = false;
+                        break;
+                    }
+                    cur_dts.push(dt.max(0.05));
+                }
+                if valid_cur {
+                    let max_tol = if len >= 4 { 4.2 } else { 3.5 };
+                    let mean_tol = if len >= 4 { 2.3 } else { 2.0 };
+                    let needed_prev_matches = if len >= 4 { 1usize } else { 2usize };
+
+                    let mut match_count = 0usize;
+                    let mut best_mean_err = f64::MAX;
+                    for prev in &self.combo_memory {
+                        if (now_ms - prev.ended_ms) < 500.0 || (now_ms - prev.ended_ms) > COMBO_MEMORY_WINDOW_MS {
+                            continue;
+                        }
+                        if prev.slots == cur_slots && prev.dts.len() == cur_dts.len() {
+                            let mut max_err = 0.0_f64;
+                            let mut sum_err = 0.0_f64;
+                            for (a, b) in prev.dts.iter().zip(cur_dts.iter()) {
+                                let err = (a - b).abs();
+                                if err > max_err {
+                                    max_err = err;
+                                }
+                                sum_err += err;
+                            }
+                            let mean_err = sum_err / cur_dts.len() as f64;
+                            if max_err <= max_tol && mean_err <= mean_tol {
+                                match_count += 1;
+                                if mean_err < best_mean_err {
+                                    best_mean_err = mean_err;
+                                }
+                            }
+                        }
+                    }
+
+                    if match_count >= needed_prev_matches {
+                        self.last_combo_alert_ms = now_ms;
+                        let combo_label = format!(
+                            "Combo {}",
+                            cur_slots
+                                .iter()
+                                .map(|&s| slot_to_short_name(s))
+                                .collect::<Vec<_>>()
+                                .join(" → ")
+                        );
+                        let step_mean = cur_dts.iter().sum::<f64>() / cur_dts.len() as f64;
+                        let span = self.combo_history[len - 1].down_ms - self.combo_history[0].down_ms;
+                        let aps = if span > 1.0 { ((len - 1) as f64) * 1000.0 / span } else { 0.0 };
+                        let any_inj = self.combo_history.iter().any(|e| e.injected);
+                        let dts_txt = cur_dts
+                            .iter()
+                            .map(|v| format!("{:.0}ms", v))
+                            .collect::<Vec<_>>()
+                            .join(" → ");
+                        let detail = format!(
+                            "{} được bấm lại {} lần cách nhau nhưng nhịp từng bước khớp y hệt [{}] (sai lệch TB chỉ ±{:.2}ms) — Dấu hiệu Macro Combo 1 nút!",
+                            combo_label,
+                            match_count + 1,
+                            dts_txt,
+                            best_mean_err
+                        );
+                        let vis: Vec<f32> = cur_dts.iter().map(|&v| v as f32).collect();
+                        if let Some(ref mut lc) = self.live_combo {
+                            lc.severity = Severity::Critical;
+                            lc.status_text = "TRÙNG KHỚP NHỊP MACRO 1 NÚT!".to_string();
+                        }
+                        self.record_alert(
+                            combo_label,
+                            MacroTriggerKind::ComboReplayFingerprint,
+                            Severity::Critical,
+                            aps,
+                            step_mean,
+                            best_mean_err,
+                            best_mean_err,
+                            compute_shannon_entropy(&cur_dts, 2.0),
+                            None,
+                            None,
+                            len,
+                            any_inj,
+                            detail,
+                            vis,
+                        );
+                        return;
+                    }
+                }
+            }
+        }
+
+        // LAYER A: Phase-Aligned Repeating Combo Cycles (k = 2..=5 keys; catches asymmetric 25ms/140ms macros!)
+        for k in 2usize..=5usize {
+            let min_cycles = if k == 2 { 4usize } else { 3usize };
+            let needed = k * min_cycles;
             if len < needed {
                 continue;
             }
             let tail: Vec<&ComboEvent> = self.combo_history.iter().skip(len - needed).collect();
             let pattern: Vec<usize> = tail[..k].iter().map(|e| e.slot).collect();
-            // Must involve at least 2 distinct keys (single-key spam is already caught by evaluate_slot!)
             if pattern.iter().all(|&s| s == pattern[0]) {
                 continue;
             }
-            let matches_pattern = tail
-                .iter()
-                .enumerate()
-                .all(|(i, ev)| ev.slot == pattern[i % k]);
-            if !matches_pattern {
+            if !tail.iter().enumerate().all(|(i, ev)| ev.slot == pattern[i % k]) {
                 continue;
             }
 
-            // Compute inter-event intervals and per-cycle durations
             let mut step_dts = Vec::with_capacity(needed - 1);
+            let mut phase_buckets: Vec<Vec<f64>> = vec![Vec::new(); k];
+            let mut valid = true;
             for i in 1..needed {
                 let dt = tail[i].down_ms - tail[i - 1].down_ms;
-                if dt > 0.2 && dt <= 350.0 {
-                    step_dts.push(dt);
+                if dt < 0.0 || dt > 420.0 {
+                    valid = false;
+                    break;
                 }
+                let cdt = dt.max(0.05);
+                step_dts.push(cdt);
+                phase_buckets[(i - 1) % k].push(cdt);
             }
-            if step_dts.len() < needed - 1 {
+            if !valid {
                 continue;
             }
 
-            let mut cycle_dts = Vec::with_capacity(3);
-            for c in 1..4 {
+            let mut cycle_dts = Vec::with_capacity(min_cycles - 1);
+            for c in 1..min_cycles {
                 cycle_dts.push(tail[c * k].down_ms - tail[(c - 1) * k].down_ms);
             }
             let total_span_ms = tail[needed - 1].down_ms - tail[0].down_ms;
@@ -550,7 +1300,6 @@ impl MacroAnalysisEngine {
                 continue;
             }
             let actions_per_sec = ((needed - 1) as f64) * 1000.0 / total_span_ms;
-
             let cycle_mean = cycle_dts.iter().sum::<f64>() / cycle_dts.len() as f64;
             let cycle_var = cycle_dts
                 .iter()
@@ -559,14 +1308,46 @@ impl MacroAnalysisEngine {
                 / cycle_dts.len() as f64;
             let cycle_sd = cycle_var.sqrt();
 
+            // Compute per-phase StdDev (defeats asymmetric alternating delays like 25ms -> 140ms -> 25ms -> 140ms!)
+            let mut max_phase_sd = 0.0_f64;
+            let mut sum_phase_sd = 0.0_f64;
+            let mut phase_count = 0usize;
+            for bucket in &phase_buckets {
+                if bucket.len() >= 2 {
+                    let pm = bucket.iter().sum::<f64>() / bucket.len() as f64;
+                    let pv = bucket.iter().map(|x| (x - pm).powi(2)).sum::<f64>() / bucket.len() as f64;
+                    let psd = pv.sqrt();
+                    if psd > max_phase_sd {
+                        max_phase_sd = psd;
+                    }
+                    sum_phase_sd += psd;
+                    phase_count += 1;
+                }
+            }
+            let avg_phase_sd = if phase_count > 0 {
+                sum_phase_sd / phase_count as f64
+            } else {
+                999.0
+            };
+
             let step_mean = step_dts.iter().sum::<f64>() / step_dts.len() as f64;
             let (_, step_mad, step_inlier) = compute_robust_regularity(&step_dts);
             let any_injected = tail.iter().filter(|e| e.injected).count() >= (needed / 2);
 
+            let phase_limit_max = if k == 2 { 1.8 } else { 2.4 };
+            let phase_limit_avg = if k == 2 { 1.4 } else { 1.8 };
+            let cycle_limit = if k == 2 { 2.5 } else { 3.5 };
+
+            let is_phase_robotic = phase_count == k
+                && max_phase_sd <= phase_limit_max
+                && avg_phase_sd <= phase_limit_avg
+                && cycle_mean <= 720.0;
+
             let is_macro_combo = any_injected
-                || actions_per_sec >= 24.0
-                || (cycle_sd <= 3.5 && cycle_mean <= 450.0)
-                || (step_mad <= 2.0 && step_inlier >= 0.85 && step_mean <= 180.0);
+                || actions_per_sec >= 22.0
+                || (cycle_sd <= cycle_limit && cycle_mean <= 650.0)
+                || is_phase_robotic
+                || (step_mad <= 1.8 && step_inlier >= 0.85 && step_mean <= 180.0);
 
             if is_macro_combo {
                 self.last_combo_alert_ms = now_ms;
@@ -578,22 +1359,33 @@ impl MacroAnalysisEngine {
                         .collect::<Vec<_>>()
                         .join(" → ")
                 );
+                let phase_note = if is_phase_robotic {
+                    format!(", lệch từng pha chỉ ±{:.2}ms (lệch pha kiểu máy)", avg_phase_sd)
+                } else {
+                    String::new()
+                };
                 let detail = format!(
-                    "Chuỗi {} lặp 4 vòng liên tiếp ở tốc độ {:.1} thao tác/s (chu kỳ TB {:.1}ms ± {:.2}ms{})!",
+                    "Tổ hợp {} lặp {} vòng liên tiếp ở tốc độ {:.1} thao tác/s (chu kỳ TB {:.1}ms ± {:.2}ms{}{})!",
                     combo_label,
+                    min_cycles,
                     actions_per_sec,
                     cycle_mean,
                     cycle_sd,
+                    phase_note,
                     if any_injected { ", giả lập SendInput" } else { "" }
                 );
                 let recent_vis: Vec<f32> = step_dts.iter().map(|&v| v as f32).collect();
+                if let Some(ref mut lc) = self.live_combo {
+                    lc.severity = Severity::Critical;
+                    lc.status_text = "COMBO MACRO LẶP NHỊP!".to_string();
+                }
                 self.record_alert(
                     combo_label,
                     MacroTriggerKind::MultiKeyComboMacro,
                     Severity::Critical,
                     actions_per_sec,
                     step_mean,
-                    cycle_sd,
+                    if is_phase_robotic { avg_phase_sd } else { cycle_sd },
                     step_mad,
                     compute_shannon_entropy(&step_dts, 2.0),
                     None,
@@ -603,7 +1395,88 @@ impl MacroAnalysisEngine {
                     detail,
                     recent_vis,
                 );
-                break;
+                return;
+            }
+        }
+
+        // LAYER C: First-Burst Absurdly Uniform Multi-Key Rhythm (>= 7 keys, >= 3 distinct) OR Sub-Human Burst
+        if len >= 5 {
+            let take_n = len.min(10);
+            let tail: Vec<&ComboEvent> = self.combo_history.iter().skip(len - take_n).collect();
+            let distinct: std::collections::HashSet<usize> = tail.iter().map(|e| e.slot).collect();
+            if distinct.len() >= 3 {
+                let mut dts = Vec::with_capacity(take_n - 1);
+                let mut all_valid = true;
+                for i in 1..take_n {
+                    let dt = tail[i].down_ms - tail[i - 1].down_ms;
+                    if dt < 0.0 || dt > 280.0 {
+                        all_valid = false;
+                        break;
+                    }
+                    dts.push(dt.max(0.05));
+                }
+                if all_valid && !dts.is_empty() {
+                    let mean = dts.iter().sum::<f64>() / dts.len() as f64;
+                    let var = dts.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / dts.len() as f64;
+                    let sd = var.sqrt();
+                    let (_, mad, inlier) = compute_robust_regularity(&dts);
+                    let span = tail[take_n - 1].down_ms - tail[0].down_ms;
+                    let aps = if span > 1.0 { ((take_n - 1) as f64) * 1000.0 / span } else { 0.0 };
+                    let any_inj = tail.iter().filter(|e| e.injected).count() >= 3;
+
+                    // C1: >= 6 transitions across >= 3 distinct keys with absurdly uniform timing (<= 2.0ms StdDev)
+                    let absurdly_uniform = dts.len() >= 6
+                        && mean <= 240.0
+                        && (sd <= 2.0 || (mad <= 1.0 && inlier >= 0.85));
+
+                    // C2: >= 4 distinct keys bursting in <= 42ms total (avg <= 11ms per key)
+                    let micro_stagger_burst =
+                        distinct.len() >= 4 && dts.len() >= 4 && span <= 42.0 && mean <= 11.0;
+
+                    if absurdly_uniform || micro_stagger_burst {
+                        self.last_combo_alert_ms = now_ms;
+                        let seq_lbl = format!(
+                            "Chuỗi {}",
+                            tail.iter()
+                                .take(7)
+                                .map(|e| slot_to_short_name(e.slot))
+                                .collect::<Vec<_>>()
+                                .join(" → ")
+                        );
+                        let detail = if micro_stagger_burst {
+                            format!(
+                                "{} xả {} phím khác nhau chỉ trong {:.1}ms (TB {:.1}ms/phím) — Xả tổ hợp siêu tốc phi vật lý!",
+                                seq_lbl, distinct.len(), span, mean
+                            )
+                        } else {
+                            format!(
+                                "{} có nhịp chuyển giữa {} phím đều một cách vô lý (TB {:.1}ms, StdDev ±{:.2}ms, MAD ±{:.2}ms)!",
+                                seq_lbl, take_n, mean, sd, mad
+                            )
+                        };
+                        let vis: Vec<f32> = dts.iter().map(|&v| v as f32).collect();
+                        if let Some(ref mut lc) = self.live_combo {
+                            lc.severity = Severity::Critical;
+                            lc.status_text = "TỔ HỢP PHÍM ĐỀU VÔ LÝ!".to_string();
+                        }
+                        self.record_alert(
+                            seq_lbl,
+                            MacroTriggerKind::RoboticComboRhythm,
+                            Severity::Critical,
+                            aps,
+                            mean,
+                            sd,
+                            mad,
+                            compute_shannon_entropy(&dts, 2.0),
+                            None,
+                            None,
+                            take_n,
+                            any_inj,
+                            detail,
+                            vis,
+                        );
+                    }
+                }
             }
         }
     }
@@ -701,6 +1574,7 @@ impl MacroAnalysisEngine {
             hook_ready,
             status_note,
             live_key: self.live_telemetry.clone(),
+            live_combo: self.live_combo.clone(),
             alerts: self.alerts.clone(),
             total_alerts_count: self.total_alerts_count,
             critical_alerts_count: self.critical_alerts_count,
@@ -760,6 +1634,35 @@ fn compute_shannon_entropy(intervals: &[f64], bin_ms: f64) -> f64 {
     h
 }
 
+/// Computes (skewness, excess_kurtosis, range_over_stddev) to distinguish machine Uniform(a,b)
+/// randomizers (kurtosis ~ -1.2, skew ~ 0, range/sd ~ 3.46) from biological Log-Normal human timing.
+fn compute_distribution_shape(intervals: &[f64], mean: f64, sd: f64) -> (f64, f64, f64) {
+    if intervals.len() < 8 || sd <= 1e-6 {
+        return (0.0, 0.0, 0.0);
+    }
+    let n = intervals.len() as f64;
+    let mut m3 = 0.0_f64;
+    let mut m4 = 0.0_f64;
+    let mut min_v = f64::MAX;
+    let mut max_v = f64::MIN;
+    for &x in intervals {
+        if x < min_v {
+            min_v = x;
+        }
+        if x > max_v {
+            max_v = x;
+        }
+        let z = (x - mean) / sd;
+        let z2 = z * z;
+        m3 += z2 * z;
+        m4 += z2 * z2;
+    }
+    let skew = m3 / n;
+    let excess_kurtosis = (m4 / n) - 3.0;
+    let range_sd = (max_v - min_v) / sd;
+    (skew, excess_kurtosis, range_sd)
+}
+
 pub fn slot_to_short_name(slot: usize) -> String {
     match slot {
         SLOT_MOUSE_LMB => "LMB".to_string(),
@@ -815,6 +1718,7 @@ struct RawInputGlobalState {
     status_note: Mutex<String>,
     hwnd_raw: AtomicIsize,
     start_instant: std::time::Instant,
+    ui_ctx: Mutex<Option<eframe::egui::Context>>,
 }
 
 static GLOBAL_RAW_STATE: OnceLock<Arc<RawInputGlobalState>> = OnceLock::new();
@@ -834,6 +1738,7 @@ impl MacroMonitorHandle {
                     status_note: Mutex::new("Đang khởi tạo bộ đo nhịp Raw Input...".to_string()),
                     hwnd_raw: AtomicIsize::new(0),
                     start_instant: std::time::Instant::now(),
+                    ui_ctx: Mutex::new(None),
                 });
                 let st_bg = Arc::clone(&st);
                 thread::Builder::new()
@@ -847,14 +1752,23 @@ impl MacroMonitorHandle {
         Self { state }
     }
 
+    pub fn set_ui_repaint_ctx(&self, ctx: eframe::egui::Context) {
+        if let Ok(mut slot) = self.state.ui_ctx.lock() {
+            *slot = Some(ctx);
+        }
+    }
+
+    #[allow(dead_code)]
     pub fn is_enabled(&self) -> bool {
         self.state.enabled.load(Ordering::Relaxed)
     }
 
+    #[allow(dead_code)]
     pub fn set_enabled(&self, on: bool) {
         self.state.enabled.store(on, Ordering::Relaxed);
     }
 
+    #[allow(dead_code)]
     pub fn clear(&self) {
         if let Ok(mut eng) = self.state.engine.lock() {
             eng.clear_all();
@@ -1021,20 +1935,49 @@ unsafe fn handle_wm_input(state: &Arc<RawInputGlobalState>, hraw: HRAWINPUT) {
 
     if dw_type == RIM_TYPEKEYBOARD.0 {
         let kb = raw.data.keyboard;
-        let vk = kb.VKey as usize;
-        // Skip invalid/synthetic orphan virtual key 0x00 and 0xFF
+        let mut vk = kb.VKey as usize;
+        // Fallback: resolve MakeCode -> VKey for scancode-only SendInput(KEYEVENTF_SCANCODE) macros!
+        if (vk == 0 || vk >= 0xFE) && kb.MakeCode != 0 {
+            let mapped = MapVirtualKeyW(kb.MakeCode as u32, MAPVK_VSC_TO_VK) as usize;
+            if mapped > 0 && mapped < 0xFE {
+                vk = mapped;
+            }
+        }
         if vk == 0 || vk >= 0xFE {
             return;
         }
         let is_up = (kb.Flags as u32 & RI_KEY_BREAK) != 0;
         let now_ms = state.start_instant.elapsed().as_secs_f64() * 1000.0;
+        let mut should_wake_ui = false;
         if let Ok(mut eng) = state.engine.lock() {
+            let before_alerts = eng.total_alerts_count;
+            let before_inj = eng.total_injected_events;
             eng.on_input_event(vk, !is_up, is_injected, now_ms);
+            if eng.total_alerts_count > before_alerts || eng.total_injected_events > before_inj {
+                should_wake_ui = true;
+            }
+        }
+        if should_wake_ui {
+            if let Ok(guard) = state.ui_ctx.try_lock() {
+                if let Some(ref ctx) = *guard {
+                    ctx.request_repaint();
+                }
+            }
         }
     } else if dw_type == RIM_TYPEMOUSE.0 {
         let mouse = raw.data.mouse;
         let btn_flags = mouse.Anonymous.Anonymous.usButtonFlags;
-        // Fast-path exit: skip 100% of mouse move / scroll packets with ZERO lock contention!
+        // Ultra-fast zero-lock check for massive single-packet Aimbot snaps (99.95% of normal moves skip lock!)
+        if mouse.usFlags.0 == 0 {
+            let snap_mag = mouse.lLastX.abs() + mouse.lLastY.abs();
+            if snap_mag >= 140 {
+                let now_ms = state.start_instant.elapsed().as_secs_f64() * 1000.0;
+                if let Ok(mut eng) = state.engine.try_lock() {
+                    eng.on_mouse_snap(mouse.lLastX, mouse.lLastY, now_ms);
+                }
+            }
+        }
+        // Fast-path exit: skip 100% of normal mouse move / scroll packets with ZERO lock contention!
         if btn_flags == 0 {
             return;
         }
@@ -1059,7 +2002,10 @@ unsafe fn handle_wm_input(state: &Arc<RawInputGlobalState>, hraw: HRAWINPUT) {
         } else {
             None
         };
+        let mut should_wake_ui = false;
         if let Ok(mut eng) = state.engine.lock() {
+            let before_alerts = eng.total_alerts_count;
+            let before_inj = eng.total_injected_events;
             if (btn_flags & RI_MOUSE_LEFT_DOWN) != 0 {
                 eng.on_input_event_xy(SLOT_MOUSE_LMB, true, is_injected, cursor_xy, now_ms);
             }
@@ -1089,6 +2035,16 @@ unsafe fn handle_wm_input(state: &Arc<RawInputGlobalState>, hraw: HRAWINPUT) {
             }
             if (btn_flags & RI_MOUSE_BTN5_UP) != 0 {
                 eng.on_input_event(SLOT_MOUSE_X2, false, is_injected, now_ms);
+            }
+            if eng.total_alerts_count > before_alerts || eng.total_injected_events > before_inj {
+                should_wake_ui = true;
+            }
+        }
+        if should_wake_ui {
+            if let Ok(guard) = state.ui_ctx.try_lock() {
+                if let Some(ref ctx) = *guard {
+                    ctx.request_repaint();
+                }
             }
         }
     }
@@ -1327,6 +2283,323 @@ pub fn run_algorithm_self_test() -> serde_json::Value {
         results.push(serde_json::json!({
             "case": "fixed_coordinate_mouse_clicker",
             "expected": "FixedCoordinateClick on LMB (640,360)",
+            "alerts_count": snap.alerts.len(),
+            "passed": ok
+        }));
+    }
+
+    // 11. Uniform Randomizer ("Humanized Macro") R spam (20 taps U(70,130) + constant 20ms hold) -> MUST DETECT UniformRandomizerMacro!
+    {
+        let mut eng = MacroAnalysisEngine::new();
+        // Evenly distributed values spanning [70..130] (exact box-uniform signature, bypasses StdDev < 5ms!)
+        let dts = [
+            72.0, 128.0, 84.0, 116.0, 96.0, 104.0, 76.0, 124.0, 88.0, 112.0,
+            70.0, 130.0, 92.0, 108.0, 80.0, 120.0, 99.0, 101.0, 74.0, 126.0,
+        ];
+        let mut t = 1000.0;
+        for &dt in &dts {
+            eng.on_input_event(0x52, true, false, t);
+            eng.on_input_event(0x52, false, false, t + 20.0);
+            t += dt;
+        }
+        let snap = eng.snapshot(true, true, String::new());
+        let ok = snap
+            .alerts
+            .iter()
+            .any(|a| a.trigger_kind == MacroTriggerKind::UniformRandomizerMacro);
+        all_passed &= ok;
+        results.push(serde_json::json!({
+            "case": "uniform_randomizer_macro_R",
+            "expected": "UniformRandomizerMacro on Phím R",
+            "alerts_count": snap.alerts.len(),
+            "passed": ok
+        }));
+    }
+
+    // 12. Aimbot Snap-to-Click (3 massive 220-count single-packet snaps followed within 18ms by LMB click) -> MUST DETECT AimbotSnapTrigger!
+    {
+        let mut eng = MacroAnalysisEngine::new();
+        let mut t = 1000.0;
+        for _ in 0..3 {
+            eng.on_mouse_snap(210, -40, t);
+            eng.on_input_event_xy(SLOT_MOUSE_LMB, true, false, Some((960, 540)), t + 18.0);
+            eng.on_input_event_xy(SLOT_MOUSE_LMB, false, false, Some((960, 540)), t + 60.0);
+            t += 1500.0;
+        }
+        let snap = eng.snapshot(true, true, String::new());
+        let ok = snap
+            .alerts
+            .iter()
+            .any(|a| a.trigger_kind == MacroTriggerKind::AimbotSnapTrigger);
+        all_passed &= ok;
+        results.push(serde_json::json!({
+            "case": "aimbot_snap_to_click",
+            "expected": "Critical AimbotSnapTrigger",
+            "alerts_count": snap.alerts.len(),
+            "passed": ok
+        }));
+    }
+
+    // 13. Natural human A-D-A-D FPS strafing (jittered 140-235ms) -> MUST BE CLEAN (0 false positives!)
+    {
+        let mut eng = MacroAnalysisEngine::new();
+        let dts = [165.0, 212.0, 148.0, 194.0, 179.0, 228.0, 156.0, 187.0, 142.0, 205.0];
+        let mut t = 1000.0;
+        for (i, &dt) in dts.iter().enumerate() {
+            let vk = if i % 2 == 0 { 0x41 } else { 0x44 }; // A / D
+            eng.on_input_event(vk, true, false, t);
+            eng.on_input_event(vk, false, false, t + 68.0);
+            t += dt;
+        }
+        let snap = eng.snapshot(true, true, String::new());
+        let ok = snap.alerts.is_empty();
+        all_passed &= ok;
+        results.push(serde_json::json!({
+            "case": "human_ad_strafing_clean",
+            "expected": "clean",
+            "alerts": snap.alerts.len(),
+            "passed": ok
+        }));
+    }
+
+    // 14. Asymmetric Phase Combo Macro: R -> 25ms -> LMB -> 140ms -> R -> 25ms -> LMB -> 140ms (x4)
+    //     Raw StdDev is ~57ms (fools naive detectors), but Phase-Aligned StdDev is < 0.3ms -> MUST CATCH!
+    {
+        let mut eng = MacroAnalysisEngine::new();
+        let mut t = 1000.0;
+        for i in 0..4 {
+            eng.on_input_event(0x52, true, false, t);
+            eng.on_input_event(0x52, false, false, t + 18.0);
+            let p1 = 25.0 + ((i % 2) as f64 * 0.3);
+            eng.on_input_event(SLOT_MOUSE_LMB, true, false, t + p1);
+            eng.on_input_event(SLOT_MOUSE_LMB, false, false, t + p1 + 20.0);
+            t += p1 + 140.0 + ((i % 2) as f64 * 0.4);
+        }
+        let snap = eng.snapshot(true, true, String::new());
+        let ok = snap
+            .alerts
+            .iter()
+            .any(|a| a.trigger_kind == MacroTriggerKind::MultiKeyComboMacro);
+        all_passed &= ok;
+        results.push(serde_json::json!({
+            "case": "asymmetric_phase_combo_R_LMB",
+            "expected": "Critical MultiKeyComboMacro (phase-aligned)",
+            "alerts_count": snap.alerts.len(),
+            "passed": ok
+        }));
+    }
+
+    // 15. Cross-Fight Combo Replay Fingerprint: 1 -> Z -> 2 -> X fired at t=1s, then replayed 8 seconds later with identical delays [38ms, 52ms, 41ms] +-0.4ms!
+    {
+        let mut eng = MacroAnalysisEngine::new();
+        // Fight 1 at t = 1000ms
+        let seq = [0x31usize, 0x5A, 0x32, 0x58]; // 1 -> Z -> 2 -> X
+        let dts1 = [0.0, 38.0, 52.0, 41.0];
+        let mut t = 1000.0;
+        for (&vk, &dt) in seq.iter().zip(dts1.iter()) {
+            t += dt;
+            eng.on_input_event(vk, true, false, t);
+            eng.on_input_event(vk, false, false, t + 22.0);
+        }
+        // Fight 2 eight seconds later (t = 9000ms) with 1-button macro replay (+-0.4ms)
+        let dts2 = [0.0, 38.3, 51.7, 41.2];
+        t = 9000.0;
+        for (&vk, &dt) in seq.iter().zip(dts2.iter()) {
+            t += dt;
+            eng.on_input_event(vk, true, false, t);
+            eng.on_input_event(vk, false, false, t + 22.0);
+        }
+        let snap = eng.snapshot(true, true, String::new());
+        let ok = snap
+            .alerts
+            .iter()
+            .any(|a| a.trigger_kind == MacroTriggerKind::ComboReplayFingerprint);
+        all_passed &= ok;
+        results.push(serde_json::json!({
+            "case": "cross_fight_combo_replay_1Z2X",
+            "expected": "Critical ComboReplayFingerprint across 8s gap",
+            "alerts_count": snap.alerts.len(),
+            "passed": ok
+        }));
+    }
+
+    // 16. Single-Burst Absurdly Uniform 7-key Combo (1 -> Z -> 2 -> X -> C -> 3 -> V once at exact 50ms +-0.2ms!)
+    {
+        let mut eng = MacroAnalysisEngine::new();
+        let seq = [0x31usize, 0x5A, 0x32, 0x58, 0x43, 0x33, 0x56];
+        let dts = [0.0, 50.1, 49.9, 50.2, 50.0, 49.8, 50.1];
+        let mut t = 1000.0;
+        for (&vk, &dt) in seq.iter().zip(dts.iter()) {
+            t += dt;
+            eng.on_input_event(vk, true, false, t);
+            eng.on_input_event(vk, false, false, t + 20.0);
+        }
+        let snap = eng.snapshot(true, true, String::new());
+        let ok = snap
+            .alerts
+            .iter()
+            .any(|a| a.trigger_kind == MacroTriggerKind::RoboticComboRhythm);
+        all_passed &= ok;
+        results.push(serde_json::json!({
+            "case": "single_burst_robotic_7key_combo",
+            "expected": "Critical RoboticComboRhythm",
+            "alerts_count": snap.alerts.len(),
+            "passed": ok
+        }));
+    }
+
+    // 17. Instant 1-shot software-injected macro key (SendInput F down+up in 2ms -> MUST CATCH IMMEDIATELY on 1st fire!)
+    {
+        let mut eng = MacroAnalysisEngine::new();
+        eng.on_input_event(0x46, true, true, 1000.0);  // Phím F injected down
+        eng.on_input_event(0x46, false, true, 1002.0); // Phím F injected up (2ms pulse!)
+        let snap = eng.snapshot(true, true, String::new());
+        let ok = snap
+            .alerts
+            .iter()
+            .any(|a| a.trigger_kind == MacroTriggerKind::SoftwareInjected);
+        all_passed &= ok;
+        results.push(serde_json::json!({
+            "case": "instant_1shot_sendinput_key_F",
+            "expected": "Critical SoftwareInjected on 1st key",
+            "alerts_count": snap.alerts.len(),
+            "passed": ok
+        }));
+    }
+
+    // 18. Instant 0ms-delay SendInput 2-key combo (I -> O fired in 1 batch at 0.05ms -> MUST CATCH IMMEDIATELY!)
+    {
+        let mut eng = MacroAnalysisEngine::new();
+        eng.on_input_event(0x49, true, true, 1000.0);
+        eng.on_input_event(0x49, false, true, 1000.02);
+        eng.on_input_event(0x4F, true, true, 1000.05);
+        eng.on_input_event(0x4F, false, true, 1000.08);
+        let snap = eng.snapshot(true, true, String::new());
+        let ok = snap
+            .alerts
+            .iter()
+            .any(|a| a.trigger_kind == MacroTriggerKind::SoftwareInjected);
+        all_passed &= ok;
+        results.push(serde_json::json!({
+            "case": "instant_0ms_sendinput_combo_IO",
+            "expected": "Critical SoftwareInjected on 0ms I->O batch",
+            "alerts_count": snap.alerts.len(),
+            "passed": ok
+        }));
+    }
+
+    // 19. Realistic Vietnamese EVKey/UniKey IME typing (physical keys + injected Backspace + VK_PACKET + 1-letter restore) -> MUST BE CLEAN!
+    {
+        let mut eng = MacroAnalysisEngine::new();
+        let mut t = 1000.0;
+        // User types "tieng" with EVKey converting "ee" -> Backspace + VK_PACKET(0xE7)
+        eng.on_input_event(0x54, true, false, t); eng.on_input_event(0x54, false, false, t + 65.0); t += 140.0;
+        eng.on_input_event(0x49, true, false, t); eng.on_input_event(0x49, false, false, t + 55.0); t += 120.0;
+        eng.on_input_event(0x45, true, false, t); eng.on_input_event(0x45, false, false, t + 70.0); t += 150.0;
+        eng.on_input_event(0x45, true, false, t); eng.on_input_event(0x45, false, false, t + 60.0);
+        // EVKey sends Backspace + VK_PACKET + restored letter within 35ms
+        eng.on_input_event(0x08, true, true, t + 10.0); eng.on_input_event(0x08, false, true, t + 12.0);
+        eng.on_input_event(0xE7, true, true, t + 15.0); eng.on_input_event(0xE7, false, true, t + 17.0);
+        eng.on_input_event(0x45, true, true, t + 30.0); eng.on_input_event(0x45, false, true, t + 32.0);
+        let snap = eng.snapshot(true, true, String::new());
+        let ok = snap.alerts.is_empty();
+        all_passed &= ok;
+        results.push(serde_json::json!({
+            "case": "evkey_ime_vietnamese_clean",
+            "expected": "clean",
+            "alerts": snap.alerts.len(),
+            "passed": ok
+        }));
+    }
+
+    // 20. Hardware/Chip 1-button combo (is_injected = false) fired ONCE: 1 -> Z -> 2 -> X with 4ms machine hold times -> MUST CATCH IMMEDIATELY!
+    {
+        let mut eng = MacroAnalysisEngine::new();
+        let seq = [(0x31usize, 0.0), (0x5A, 35.0), (0x32, 90.0), (0x58, 130.0)];
+        for &(vk, offset) in &seq {
+            eng.on_input_event(vk, true, false, 1000.0 + offset);
+            eng.on_input_event(vk, false, false, 1000.0 + offset + 4.0);
+        }
+        let snap = eng.snapshot(true, true, String::new());
+        let ok = snap
+            .alerts
+            .iter()
+            .any(|a| a.trigger_kind == MacroTriggerKind::RoboticComboRhythm);
+        all_passed &= ok;
+        results.push(serde_json::json!({
+            "case": "hardware_1burst_ultrashort_combo_1Z2X",
+            "expected": "Critical RoboticComboRhythm on 1st fire",
+            "alerts_count": snap.alerts.len(),
+            "passed": ok
+        }));
+    }
+
+    // 21. SMART Flight-Time Macro: Randomized Hold (18..52ms) fools Down-to-Down StdDev (~12ms),
+    //     but Release-to-Next-Press Sleep(45ms) is robotic (±0.4ms) -> MUST CATCH!
+    {
+        let mut eng = MacroAnalysisEngine::new();
+        let holds = [18.0, 47.0, 23.0, 51.0, 30.0, 19.0, 44.0, 27.0, 50.0, 21.0, 39.0, 48.0];
+        let mut t = 1000.0;
+        for (i, &h) in holds.iter().enumerate() {
+            eng.on_input_event(0x52, true, false, t);
+            eng.on_input_event(0x52, false, false, t + h);
+            let sleep_gap = 45.0 + ((i % 3) as f64 - 1.0) * 0.4;
+            t += h + sleep_gap;
+        }
+        let snap = eng.snapshot(true, true, String::new());
+        let ok = snap
+            .alerts
+            .iter()
+            .any(|a| a.trigger_kind == MacroTriggerKind::RoboticRegularity);
+        all_passed &= ok;
+        results.push(serde_json::json!({
+            "case": "smart_fixed_flight_time_randomized_hold",
+            "expected": "Critical RoboticRegularity via Flight Time",
+            "alerts_count": snap.alerts.len(),
+            "passed": ok
+        }));
+    }
+
+    // 22. SMART Same-Key Alternating 2-Phase Macro (40ms -> 125ms -> 40ms -> 125ms -> raw StdDev = 42ms!) -> MUST CATCH!
+    {
+        let mut eng = MacroAnalysisEngine::new();
+        let mut t = 1000.0;
+        for i in 0..14 {
+            eng.on_input_event(0x52, true, false, t);
+            eng.on_input_event(0x52, false, false, t + 18.0);
+            let step = if i % 2 == 0 { 40.0 } else { 125.0 } + ((i % 3) as f64 - 1.0) * 0.4;
+            t += step;
+        }
+        let snap = eng.snapshot(true, true, String::new());
+        let ok = snap
+            .alerts
+            .iter()
+            .any(|a| a.trigger_kind == MacroTriggerKind::RoboticRegularity);
+        all_passed &= ok;
+        results.push(serde_json::json!({
+            "case": "smart_same_key_2phase_alternating_macro",
+            "expected": "Critical RoboticRegularity via 2-phase split",
+            "alerts_count": snap.alerts.len(),
+            "passed": ok
+        }));
+    }
+
+    // 23. SMART Sustained Jittered Zero-Fatigue Macro (12 KPS with ±6ms jitter, flat hold 22ms ± 0.8ms) -> MUST CATCH!
+    {
+        let mut eng = MacroAnalysisEngine::new();
+        let jitters = [76.0, 88.0, 81.0, 90.0, 78.0, 85.0, 79.0, 89.0, 82.0, 86.0, 77.0, 87.0, 80.0, 88.0, 83.0, 79.0, 86.0, 81.0, 84.0, 80.0];
+        let mut t = 1000.0;
+        for (i, &dt) in jitters.iter().enumerate() {
+            eng.on_input_event(0x52, true, false, t);
+            eng.on_input_event(0x52, false, false, t + 22.0 + ((i % 3) as f64 - 1.0) * 0.7);
+            t += dt;
+        }
+        let snap = eng.snapshot(true, true, String::new());
+        let ok = !snap.alerts.is_empty();
+        all_passed &= ok;
+        results.push(serde_json::json!({
+            "case": "smart_sustained_jittered_zero_fatigue_macro",
+            "expected": "High/Critical Macro caught",
             "alerts_count": snap.alerts.len(),
             "passed": ok
         }));

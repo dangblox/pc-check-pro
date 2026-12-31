@@ -1,3 +1,4 @@
+use crate::kernel_hw_audit;
 use crate::models::{
     DeepProcessFinding, DeepScanResult, DriverInfo, HandleThreat, MemoryRegionInfo,
     MemoryScanResult, ModuleInfo, PeCapability, ProcessInfo, Severity, SignatureStatus,
@@ -5,7 +6,8 @@ use crate::models::{
 };
 use crate::pe_analyzer::{self, fnv1a_lower};
 use crate::scanner::{
-    is_game_process_name, is_known_windows_system_path, match_suspicious_keyword,
+    is_game_process_name, is_known_windows_system_path, is_major_trusted_signer,
+    is_script_interpreter, is_verified_legit_vietnamese_ime, match_suspicious_keyword,
 };
 use crate::win_api::{
     begin_background_io_priority, end_background_io_priority, to_wide_null,
@@ -35,7 +37,6 @@ use windows::Win32::System::Threading::{
 
 const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC0000004u32 as i32;
 const SYSTEM_EXTENDED_HANDLE_INFORMATION: u32 = 64;
-const SYSTEM_CODE_INTEGRITY_INFORMATION: u32 = 103;
 
 const ACCESS_VM_OPERATION: u32 = 0x0008;
 const ACCESS_VM_READ: u32 = 0x0010;
@@ -60,12 +61,6 @@ struct SystemHandleTableEntryInfoEx {
     object_type_index: u16,
     handle_attributes: u32,
     reserved: u32,
-}
-
-#[repr(C)]
-struct SystemCodeIntegrityInfo {
-    length: u32,
-    code_integrity_options: u32,
 }
 
 fn get_nt_query_system_information() -> Option<NtQuerySystemInformationFn> {
@@ -116,7 +111,106 @@ fn is_known_byovd_driver(file_name: &str) -> bool {
     HASHES.contains(&fnv1a_lower(file_name.as_bytes()))
 }
 
-/// Deep Live Runtime Scan (Handles + Kernel Drivers + Code Integrity + Running PE + Game DLL/RAM)
+/// Compile-time hashed cheat/macro/hook/automation DLL & Python `.pyd` module names.
+/// Catches PyInstaller bundles, Lua executors, and renamed C++/C# cheats via their LIVE loaded modules in RAM!
+fn is_cheat_or_macro_runtime_module(mod_name_lower: &str, mod_path_lower: &str, host_is_game: bool) -> Option<&'static str> {
+    const ALWAYS_CHEAT_MODS: &[u64] = &[
+        fnv1a_lower(b"interception.dll"),
+        fnv1a_lower(b"minhook.dll"),
+        fnv1a_lower(b"minhook.x64.dll"),
+        fnv1a_lower(b"minhook.x86.dll"),
+        fnv1a_lower(b"detours.dll"),
+        fnv1a_lower(b"frida-agent.dll"),
+        fnv1a_lower(b"dd64.dll"),
+        fnv1a_lower(b"dd32.dll"),
+        fnv1a_lower(b"ddhid.dll"),
+        fnv1a_lower(b"kmnet.dll"),
+        fnv1a_lower(b"kmboxnet.dll"),
+        fnv1a_lower(b"makcu.dll"),
+        fnv1a_lower(b"autohotkey.dll"),
+        fnv1a_lower(b"autoitx3.dll"),
+        fnv1a_lower(b"autoitx3_x64.dll"),
+        fnv1a_lower(b"solara.dll"),
+        fnv1a_lower(b"xeno.dll"),
+        fnv1a_lower(b"seliware.dll"),
+        fnv1a_lower(b"celery.dll"),
+    ];
+    let h = fnv1a_lower(mod_name_lower.as_bytes());
+    if ALWAYS_CHEAT_MODS.contains(&h) {
+        return Some("Nạp DLL chuyên dụng Hack / Hook / Giả lập đầu vào (Interception/MinHook/DD/KMBox)!");
+    }
+
+    // Outside real games, loading Lua/Luau VM or Python macro/memory automation packages inside an unsigned/script process!
+    if !host_is_game {
+        const NON_GAME_LUA_HASHES: &[u64] = &[
+            fnv1a_lower(b"luau.dll"),
+            fnv1a_lower(b"lua51.dll"),
+            fnv1a_lower(b"lua54.dll"),
+        ];
+        if NON_GAME_LUA_HASHES.contains(&h) {
+            return Some("Ứng dụng ngoài game đang nạp thư viện Lua/Luau VM (nghi vấn Executor / Script)!");
+        }
+        // Python/PyInstaller live automation/cheat package paths inside site-packages or %TEMP%\_MEI*
+        for &(pat, desc) in &[
+            ("pydirectinput", "Nạp module Python giả lập phím DirectInput (pydirectinput)!"),
+            ("pyautogui", "Nạp module Python tự động điều khiển chuột/phím (pyautogui)!"),
+            ("pynput", "Nạp module Python bắt/giả lập phím chuột (pynput)!"),
+            ("pymem", "Nạp module Python đọc/ghi RAM tiến trình khác (pymem)!"),
+            ("kmnet", "Nạp module điều khiển phần cứng KMBox (kmnet)!"),
+            ("interception", "Nạp module Interception giả lập chuột/phím!"),
+        ] {
+            if mod_name_lower.contains(pat) || mod_path_lower.contains(pat) {
+                return Some(desc);
+            }
+        }
+    }
+    None
+}
+
+/// Detects DLL Side-Loading / Hijacking (Proxy DLLs like unsigned `version.dll`, `dinput8.dll`, `dxgi.dll`,
+/// `winmm.dll`, `dbghelp.dll` loaded from outside `C:\Windows\System32` / `SysWOW64` / `WinSxS`).
+pub fn is_system_proxy_dll_hijack(mod_name: &str, mod_path: &str, sig: &SignatureStatus) -> bool {
+    if matches!(sig, SignatureStatus::SignedValid) {
+        return false;
+    }
+    let pl = mod_path.to_lowercase();
+    if pl.starts_with("c:\\windows\\system32\\")
+        || pl.starts_with("c:\\windows\\syswow64\\")
+        || pl.starts_with("c:\\windows\\winsxs\\")
+    {
+        return false;
+    }
+    const PROXY_TARGETS: &[u64] = &[
+        fnv1a_lower(b"version.dll"),
+        fnv1a_lower(b"winmm.dll"),
+        fnv1a_lower(b"ws2_32.dll"),
+        fnv1a_lower(b"dbghelp.dll"),
+        fnv1a_lower(b"cryptbase.dll"),
+        fnv1a_lower(b"netapi32.dll"),
+        fnv1a_lower(b"userenv.dll"),
+        fnv1a_lower(b"uxtheme.dll"),
+        fnv1a_lower(b"dwmapi.dll"),
+        fnv1a_lower(b"wtsapi32.dll"),
+        fnv1a_lower(b"secur32.dll"),
+        fnv1a_lower(b"propsys.dll"),
+        fnv1a_lower(b"winhttp.dll"),
+        fnv1a_lower(b"wininet.dll"),
+        fnv1a_lower(b"oleacc.dll"),
+        fnv1a_lower(b"msimg32.dll"),
+        fnv1a_lower(b"iphlpapi.dll"),
+        fnv1a_lower(b"hid.dll"),
+        fnv1a_lower(b"xinput1_3.dll"),
+        fnv1a_lower(b"xinput1_4.dll"),
+        fnv1a_lower(b"dinput8.dll"),
+        fnv1a_lower(b"dxgi.dll"),
+        fnv1a_lower(b"d3d11.dll"),
+        fnv1a_lower(b"d3d9.dll"),
+        fnv1a_lower(b"opengl32.dll"),
+    ];
+    PROXY_TARGETS.contains(&fnv1a_lower(mod_name.as_bytes()))
+}
+
+/// Deep Live Runtime Scan (Handles + Kernel Drivers + Code Integrity + Running PE + Game/Unsigned/Side-Load DLL/RAM)
 pub fn run_deep_system_scan(processes: &[ProcessInfo]) -> DeepScanResult {
     begin_background_io_priority();
     let started = Instant::now();
@@ -124,6 +218,9 @@ pub fn run_deep_system_scan(processes: &[ProcessInfo]) -> DeepScanResult {
     let system_integrity = inspect_system_integrity();
     let handle_threats = scan_cross_process_handles(processes);
     let (suspicious_drivers, total_drivers_checked) = scan_kernel_drivers();
+    let recent_driver_installs = kernel_hw_audit::scan_recent_driver_installs_7045();
+    let recent_closed_apps = kernel_hw_audit::scan_recent_closed_apps_bam(processes);
+    let hardware_report = kernel_hw_audit::run_hardware_cheat_audit();
 
     let mut process_findings: Vec<DeepProcessFinding> = Vec::new();
     let mut seen_pe_paths: HashSet<String> = HashSet::new();
@@ -141,6 +238,8 @@ pub fn run_deep_system_scan(processes: &[ProcessInfo]) -> DeepScanResult {
         // 1. Live PE Rewrite-Memory / Injection analysis for running non-system apps
         if !proc.is_system_process && proc.file_exists && !proc.path.is_empty() {
             let path_lower = proc.path.to_lowercase();
+            let in_pf = path_lower.starts_with("c:\\program files\\")
+                || path_lower.starts_with("c:\\program files (x86)\\");
             if seen_pe_paths.insert(path_lower) {
                 let actual_sig = if matches!(proc.signature, SignatureStatus::Pending) {
                     verify_signature_cached(&proc.path)
@@ -148,11 +247,32 @@ pub fn run_deep_system_scan(processes: &[ProcessInfo]) -> DeepScanResult {
                     proc.signature.clone()
                 };
                 let is_unsigned = !matches!(actual_sig, SignatureStatus::SignedValid);
+                let actual_signer = if !is_unsigned {
+                    if !proc.signer_name.trim().is_empty() {
+                        proc.signer_name.clone()
+                    } else {
+                        crate::win_api::extract_signer_name_cached(&proc.path)
+                    }
+                } else {
+                    String::new()
+                };
                 let pe = pe_analyzer::analyze_file_cached(&proc.path);
+                let is_legit_ime = is_verified_legit_vietnamese_ime(
+                    &proc.name,
+                    proc.pe_identity.as_ref(),
+                    Some(&pe),
+                );
 
-                if pe.is_pe && pe.is_suspicious() {
+                if pe.is_pe && pe.is_suspicious() && !is_legit_ime {
+                    let is_unknown_signer =
+                        !actual_signer.trim().is_empty() && !is_major_trusted_signer(&actual_signer);
                     let allow = if is_unsigned {
                         true
+                    } else if is_unknown_signer && !in_pf {
+                        pe.has_memory_rewrite()
+                            || pe.capabilities.contains(&PeCapability::GameHackStrings)
+                            || pe.capabilities.contains(&PeCapability::DriverLoadByovd)
+                            || pe.capabilities.contains(&PeCapability::OverlayStreamProof)
                     } else {
                         pe.capabilities.contains(&PeCapability::GameHackStrings)
                             || pe.capabilities.contains(&PeCapability::DriverLoadByovd)
@@ -214,27 +334,126 @@ pub fn run_deep_system_scan(processes: &[ProcessInfo]) -> DeepScanResult {
             }
         }
 
-        // 2. For active games or high-risk running apps, inspect loaded DLLs & RWX/Private RAM regions
-        if proc.is_game_process || proc.risk_score >= 45 {
-            let mem = scan_process_memory(proc.pid);
-            if mem.max_private_exec_kb >= 2048 && proc.is_game_process {
-                process_findings.push(DeepProcessFinding {
-                    pid: proc.pid,
-                    name: proc.name.clone(),
-                    path: proc.path.clone(),
-                    category: "Vùng nhớ thực thi ẩn trong Game".to_string(),
-                    detail: format!(
-                        "Phát hiện vùng nhớ thực thi ẩn lớn ({:.1} MB MEM_PRIVATE) không gắn DLL — nghi vấn Manual-Map!",
-                        mem.max_private_exec_kb as f64 / 1024.0
-                    ),
-                    severity: Severity::High,
-                    score: 80,
-                });
+        // 2. Inspect live loaded DLL / .pyd modules on:
+        //    - Active games & high-risk apps
+        //    - ALL unsigned non-IME apps & script interpreters
+        //    - Signed non-system apps running OUTSIDE C:\Windows & Program Files (catches DLL Side-Loading / Hijacking!)
+        let is_unsigned_non_ime = !proc.is_system_process
+            && !matches!(proc.signature, SignatureStatus::SignedValid | SignatureStatus::AccessDenied)
+            && !is_verified_legit_vietnamese_ime(
+                &proc.name,
+                proc.pe_identity.as_ref(),
+                proc.pe_analysis.as_ref(),
+            );
+        let proc_path_low = proc.path.to_lowercase();
+        let is_signed_outside_pf = !proc.is_system_process
+            && matches!(proc.signature, SignatureStatus::SignedValid)
+            && !proc_path_low.is_empty()
+            && !proc_path_low.starts_with("c:\\windows\\")
+            && !proc_path_low.starts_with("c:\\program files\\")
+            && !proc_path_low.starts_with("c:\\program files (x86)\\");
+        let should_inspect_mods = proc.is_game_process
+            || proc.risk_score >= 45
+            || is_unsigned_non_ime
+            || is_script_interpreter(&proc.name)
+            || is_signed_outside_pf;
+
+        if should_inspect_mods {
+            if proc.is_game_process || proc.risk_score >= 45 {
+                let mem = scan_process_memory(proc.pid);
+                if mem.max_private_exec_kb >= 2048 && proc.is_game_process {
+                    process_findings.push(DeepProcessFinding {
+                        pid: proc.pid,
+                        name: proc.name.clone(),
+                        path: proc.path.clone(),
+                        category: "Vùng nhớ thực thi ẩn trong Game".to_string(),
+                        detail: format!(
+                            "Phát hiện vùng nhớ thực thi ẩn lớn ({:.1} MB MEM_PRIVATE) không gắn DLL — nghi vấn Manual-Map!",
+                            mem.max_private_exec_kb as f64 / 1024.0
+                        ),
+                        severity: Severity::High,
+                        score: 80,
+                    });
+                }
             }
 
-            if let Ok(mods) = enumerate_process_modules(proc.pid, true) {
+            let proc_dir_low = Path::new(&proc.path)
+                .parent()
+                .map(|p| p.to_string_lossy().to_lowercase())
+                .unwrap_or_default();
+            let run_full_pe_on_dlls = proc.is_game_process || proc.risk_score >= 45;
+            if let Ok(mods) = enumerate_process_modules(proc.pid, run_full_pe_on_dlls) {
                 for m in mods {
-                    if !m.suspicious_reasons.is_empty() && !m.is_system {
+                    let ml = m.name.to_lowercase();
+                    let pl = m.path.to_lowercase();
+
+                    // A. Catch cheat / macro / hook / Python-automation modules loaded live into RAM (even inside signed apps!)
+                    if let Some(mod_reason) =
+                        is_cheat_or_macro_runtime_module(&ml, &pl, proc.is_game_process)
+                    {
+                        process_findings.push(DeepProcessFinding {
+                            pid: proc.pid,
+                            name: format!("{} -> [Module: {}]", proc.name, m.name),
+                            path: m.path.clone(),
+                            category: "Module Hack / Macro Nạp Trong RAM".to_string(),
+                            detail: format!("{} ({})", mod_reason, m.path),
+                            severity: Severity::Critical,
+                            score: 88,
+                        });
+                        continue;
+                    }
+
+                    // B. Catch DLL Side-Loading / Hijacking (unsigned System Proxy DLL like version.dll, dinput8.dll, dxgi.dll loaded outside System32!)
+                    if is_system_proxy_dll_hijack(&ml, &pl, &m.signature) {
+                        process_findings.push(DeepProcessFinding {
+                            pid: proc.pid,
+                            name: format!("{} -> [Proxy DLL: {}]", proc.name, m.name),
+                            path: m.path.clone(),
+                            category: "DLL Side-Loading / Hijacking!".to_string(),
+                            detail: format!(
+                                "Phát hiện Proxy DLL '{}' CHƯA KÝ SỐ giả dạng thư viện hệ thống Windows nạp ngoài System32 ({}) — kỹ thuật núp bóng app hợp pháp!",
+                                m.name, m.path
+                            ),
+                            severity: Severity::Critical,
+                            score: 92,
+                        });
+                        continue;
+                    }
+
+                    // C. Foreign unsigned DLL injected from a different folder into a signed app running outside Program Files!
+                    if is_signed_outside_pf
+                        && !m.is_system
+                        && !matches!(m.signature, SignatureStatus::SignedValid | SignatureStatus::AccessDenied)
+                        && !pl.starts_with("c:\\windows\\")
+                        && !pl.starts_with("c:\\program files\\")
+                        && !pl.starts_with("c:\\program files (x86)\\")
+                        && (proc_dir_low.is_empty() || !pl.starts_with(&proc_dir_low))
+                    {
+                        let dll_pe = pe_analyzer::analyze_file_cached(&m.path);
+                        let dll_dangerous = dll_pe.is_pe
+                            && (dll_pe.has_memory_rewrite()
+                                || dll_pe.capabilities.contains(&PeCapability::GameHackStrings)
+                                || dll_pe.capabilities.contains(&PeCapability::OverlayStreamProof)
+                                || dll_pe.capabilities.contains(&PeCapability::InputHookMacro));
+                        if dll_dangerous {
+                            process_findings.push(DeepProcessFinding {
+                                pid: proc.pid,
+                                name: format!("{} -> [DLL Lạ: {}]", proc.name, m.name),
+                                path: m.path.clone(),
+                                category: "DLL Hack Tiêm Vào App Hợp Pháp!".to_string(),
+                                detail: format!(
+                                    "DLL chưa ký số '{}' từ thư mục khác đang nạp vào app ký số '{}' với dấu hiệu: {} ({})",
+                                    m.name, proc.name, dll_pe.summary, m.path
+                                ),
+                                severity: Severity::Critical,
+                                score: 92,
+                            });
+                            continue;
+                        }
+                    }
+
+                    // D. Standard injected / tampered / unsigned foreign DLL check on games & high-risk apps
+                    if run_full_pe_on_dlls && !m.suspicious_reasons.is_empty() && !m.is_system {
                         let high = !m.exists_on_disk
                             || matches!(m.signature, SignatureStatus::InvalidSignature)
                             || m.pe_analysis.as_ref().map(|p| p.is_suspicious()).unwrap_or(false);
@@ -267,45 +486,15 @@ pub fn run_deep_system_scan(processes: &[ProcessInfo]) -> DeepScanResult {
         system_integrity,
         process_findings,
         memory_rewrite_binaries_count,
+        recent_driver_installs,
+        recent_closed_apps,
+        hardware_report,
     }
 }
 
-/// Checks Windows Code Integrity (Test-Signing / Kernel Debug Mode)
+/// Checks Windows Kernel Shield (Secure Boot, HVCI, VBS, DMA Protection, Blocklist, Test-Signing, Debug Mode)
 pub fn inspect_system_integrity() -> SystemIntegrityInfo {
-    let mut info = SystemIntegrityInfo::default();
-    if let Some(nt_query) = get_nt_query_system_information() {
-        let mut ci = SystemCodeIntegrityInfo {
-            length: std::mem::size_of::<SystemCodeIntegrityInfo>() as u32,
-            code_integrity_options: 0,
-        };
-        let mut ret_len = 0u32;
-        let status = unsafe {
-            nt_query(
-                SYSTEM_CODE_INTEGRITY_INFORMATION,
-                &mut ci as *mut _ as *mut c_void,
-                std::mem::size_of::<SystemCodeIntegrityInfo>() as u32,
-                &mut ret_len,
-            )
-        };
-        if status == 0 {
-            info.code_integrity_options = ci.code_integrity_options;
-            if (ci.code_integrity_options & 0x02) != 0 {
-                info.test_signing_enabled = true;
-                info.notes.push(
-                    "CẢNH BÁO: Windows đang bật TEST-SIGNING MODE (cho phép nạp driver hack chưa ký số)!"
-                        .to_string(),
-                );
-            }
-            if (ci.code_integrity_options & 0x80) != 0 {
-                info.debug_mode_enabled = true;
-                info.notes.push(
-                    "CẢNH BÁO: Windows đang bật KERNEL DEBUG MODE (dấu hiệu vượt kiểm tra bảo vệ nhân)!"
-                        .to_string(),
-                );
-            }
-        }
-    }
-    info
+    kernel_hw_audit::inspect_kernel_shield()
 }
 
 /// Scans kernel handle table for non-system running processes holding VM_WRITE / VM_READ / CREATE_THREAD handles
@@ -402,7 +591,19 @@ pub fn scan_cross_process_handles(processes: &[ProcessInfo]) -> Vec<HandleThreat
         let Some(src_info) = proc_map.get(&src_pid) else {
             continue;
         };
-        if src_info.is_system_process || is_trusted_handle_holder(&src_info.name, &src_info.path) {
+        if src_info.is_system_process {
+            continue;
+        }
+        // SECURITY FIX: Verify actual valid digital signature BEFORE trusting a handle holder by name!
+        // Prevents a cheat renamed to `discord.exe` / `obs64.exe` from bypassing Handle RAM scanning!
+        let src_sig_pre = if matches!(src_info.signature, SignatureStatus::Pending) && !src_info.path.is_empty() {
+            verify_signature_cached(&src_info.path)
+        } else {
+            src_info.signature.clone()
+        };
+        if matches!(src_sig_pre, SignatureStatus::SignedValid)
+            && is_trusted_handle_holder(&src_info.name, &src_info.path)
+        {
             continue;
         }
 
@@ -460,12 +661,31 @@ pub fn scan_cross_process_handles(processes: &[ProcessInfo]) -> Vec<HandleThreat
         let has_thread = (access & ACCESS_CREATE_THREAD) != 0;
         let has_read = (access & ACCESS_VM_READ) != 0;
         let is_full = (access & ACCESS_ALL_ACCESS_MASK) == ACCESS_ALL_ACCESS_MASK;
-        let actual_sig = if matches!(src_info.signature, SignatureStatus::Pending) && !src_info.path.is_empty() {
-            verify_signature_cached(&src_info.path)
-        } else {
-            src_info.signature.clone()
-        };
+        let actual_sig = src_sig_pre.clone();
         let is_unsigned = !matches!(actual_sig, SignatureStatus::SignedValid);
+
+        // Allow genuine Vietnamese IMEs (EVKey / UniKey / OpenKey) holding read-only VM_READ (GetModuleFileNameExW for Exclude Apps)
+        if !has_write && !has_op && !has_thread {
+            let is_vn_ime = is_verified_legit_vietnamese_ime(
+                &src_info.name,
+                src_info.pe_identity.as_ref(),
+                src_info.pe_analysis.as_ref(),
+            );
+            if is_vn_ime {
+                continue;
+            }
+        }
+
+        // Allow a game's own validly-signed crash handler / launcher living in the same version folder (e.g. RobloxCrashHandler.exe)
+        if !is_unsigned {
+            if let Some(ti) = target_info {
+                let src_dir = Path::new(&src_info.path).parent().and_then(|d| d.to_str()).unwrap_or("");
+                let tgt_dir = Path::new(&ti.path).parent().and_then(|d| d.to_str()).unwrap_or("");
+                if !src_dir.is_empty() && src_dir.eq_ignore_ascii_case(tgt_dir) {
+                    continue;
+                }
+            }
+        }
 
         if !target_is_game && !(is_unsigned && (has_write || has_thread)) {
             continue;
@@ -580,6 +800,22 @@ fn is_trusted_handle_holder(name: &str, path: &str) -> bool {
         "lghub",
         "corsair",
         "icue",
+        "steelseries",
+        "overwolf",
+        "medal",
+        "zalo",
+        "chrome.exe",
+        "msedge.exe",
+        "firefox.exe",
+        "explorer.exe",
+        "robloxplayerlauncher.exe",
+        "robloxcrashhandler.exe",
+        "robloxstudiobeta.exe",
+        "parsec",
+        "anydesk",
+        "teamviewer",
+        "foxit",
+        "antigravity",
         "code.exe",
         "devenv.exe",
     ];
@@ -654,6 +890,14 @@ pub fn scan_kernel_drivers() -> (Vec<DriverInfo>, usize) {
             }
         }
 
+        let file_deleted_after_load = !name_lower.starts_with("dump_")
+            && path.contains(":\\")
+            && !Path::new(&path).exists();
+        if file_deleted_after_load {
+            reasons.push("Driver .sys đã bị XÓA khỏi ổ đĩa sau khi nạp vào Kernel!".to_string());
+            sev = Severity::Critical;
+        }
+
         let signature = if !in_normal_dir || is_byovd || !reasons.is_empty() {
             let sig = verify_signature_cached(&path);
             match sig {
@@ -725,6 +969,7 @@ pub fn enumerate_process_modules(pid: u32, run_pe_check: bool) -> Result<Vec<Mod
         };
 
         let mut modules = Vec::new();
+        let mut host_dir_lower: Option<String> = None;
         if Module32FirstW(snap, &mut entry).is_ok() {
             loop {
                 let name = utf16_z_to_string(&entry.szModule);
@@ -734,13 +979,25 @@ pub fn enumerate_process_modules(pid: u32, run_pe_check: bool) -> Result<Vec<Mod
                 let is_system = is_known_windows_system_path(&path);
                 let exists_on_disk = Path::new(&path).exists();
 
+                let path_lower = path.to_lowercase();
+                let name_lower = name.to_lowercase();
+                if host_dir_lower.is_none() && name_lower.ends_with(".exe") {
+                    if let Some(parent) = Path::new(&path_lower).parent().and_then(|p| p.to_str()) {
+                        if !parent.is_empty() {
+                            host_dir_lower = Some(format!("{}\\", parent.trim_end_matches('\\')));
+                        }
+                    }
+                }
+                let in_host_dir = host_dir_lower
+                    .as_ref()
+                    .map(|dir| path_lower.starts_with(dir))
+                    .unwrap_or(false);
+
                 let mut suspicious_reasons = Vec::new();
                 if !exists_on_disk && !path.is_empty() {
                     suspicious_reasons.push("DLL đã bị xóa khỏi ổ đĩa sau khi nạp!".to_string());
                 }
 
-                let path_lower = path.to_lowercase();
-                let name_lower = name.to_lowercase();
                 if !is_system {
                     if path_lower.contains("\\temp\\")
                         || path_lower.contains("\\downloads\\")
@@ -758,11 +1015,13 @@ pub fn enumerate_process_modules(pid: u32, run_pe_check: bool) -> Result<Vec<Mod
                 } else {
                     let s = verify_signature_cached(&path);
                     match s {
-                        SignatureStatus::Unsigned => {
-                            suspicious_reasons.push("DLL ngoài hệ thống chưa ký số (Unsigned).".to_string());
+                        // Only flag unsigned DLLs loaded from OUTSIDE the game/app's own install directory!
+                        // (Games legitimately ship unsigned engine DLLs like fmod/openal/physx in their own folder)
+                        SignatureStatus::Unsigned if !in_host_dir && name_lower.ends_with(".dll") => {
+                            suspicious_reasons.push("DLL ngoài thư mục ứng dụng chưa ký số (Unsigned).".to_string());
                         }
                         SignatureStatus::InvalidSignature => {
-                            suspicious_reasons.push("Chữ ký số DLL không hợp lệ!".to_string());
+                            suspicious_reasons.push("Chữ ký số DLL bị sửa đổi / thu hồi!".to_string());
                         }
                         _ => {}
                     }
@@ -772,7 +1031,14 @@ pub fn enumerate_process_modules(pid: u32, run_pe_check: bool) -> Result<Vec<Mod
                 let pe_analysis = if run_pe_check && !is_system && exists_on_disk && name_lower.ends_with(".dll") {
                     let pe = pe_analyzer::analyze_file_cached(&path);
                     if pe.is_pe && pe.is_suspicious() && !matches!(signature, SignatureStatus::SignedValid) {
-                        suspicious_reasons.push(format!("Phân tích DLL nghi vấn: {}", pe.summary));
+                        // Inside the game's own folder, only flag DLLs with strong cheat traits (MemoryWrite/Inject/GameHack/Overlay)
+                        let strong_cheat_dll = pe.has_memory_rewrite()
+                            || pe.capabilities.contains(&PeCapability::GameHackStrings)
+                            || pe.capabilities.contains(&PeCapability::OverlayStreamProof)
+                            || pe.capabilities.contains(&PeCapability::DriverLoadByovd);
+                        if !in_host_dir || strong_cheat_dll {
+                            suspicious_reasons.push(format!("Phân tích DLL nghi vấn: {}", pe.summary));
+                        }
                     }
                     Some(pe)
                 } else {
